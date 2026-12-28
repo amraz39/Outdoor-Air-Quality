@@ -1,4 +1,27 @@
 # Outdoor Air Quality Station — ESP32 Dashboard for Windows PC
+# v2.20 — Coherent history, graph hover and CO health
+#   - Graph V61/V62 history and live values, with hover details.
+#   - Show a valid CO reading with no reported fault in green.
+#
+# v2.19 — Show the assumed-baseline CO signal index prominently
+#   - The relative estimate is not calibrated CO concentration.
+#
+# v2.18 — Correct CO low-side feedback display
+#   - Show calibrated A1 node and endpoints independently of heater estimate.
+#
+# v2.17 — Group CO readings and show divider-side heater feedback
+#   - Place all CO readings together; display estimated A1 ADC-side voltage.
+#
+# v2.16 — Dust pulse comparison
+#   - Display matched LED-on/off ADC readings from V61.
+#
+# v2.15 — Match coherent polling to firmware
+#   - Poll V61/V62 at the firmware's five-second publication cadence.
+#
+# v2.14 — Coherent sensor display
+#   - Render grouped sensors from a matched V61/V62 snapshot.
+#   - Show UV and dust raw diagnostics from extended V61.
+#
 # v2.13 — Expanded health indicators
 #   - Adds SYSTEM and individual sensor indicators based on available telemetry.
 #   - SYSTEM checks V20 Wi-Fi and the V4 heartbeat; it is not a per-core test.
@@ -178,6 +201,8 @@
 # ============================================================
 
 import math
+from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS
+from telemetry_capture import CsvCapture
 import os
 import re
 import csv
@@ -197,7 +222,7 @@ from pathlib import Path
 import requests
 import numpy as np
 import customtkinter as ctk
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
 import tkinter as tk
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -312,17 +337,15 @@ DIAG_PINS = {
     "rtc_checkpoint": 51,
 }
 
+# Graph keys match the same coherent values shown in the sensor panels.
+# CO is the signal index, not calibrated CO ppm; never merge it with V2 ppm.
 GRAPH_PINS = {
-    "TVOC (ppb)": SENSOR_PINS["tvoc"],
-    "eCO2 (ppm)": SENSOR_PINS["eco2"],
-    "CO (ppm)": SENSOR_PINS["co_ppm"],
-    "Dust (mg/m³)": SENSOR_PINS["dust"],
+    "TVOC (ppb)": "tvoc",
+    "eCO2 (ppm)": "eco2",
+    "CO signal index": "co_relative_index",
+    "Dust (mg/m³)": "dust",
 }
-
-# Reverse lookup used when live polled values are added to the graphs.
-GRAPH_VALUE_KEYS = {
-    pin: key for key, pin in SENSOR_PINS.items() if pin in GRAPH_PINS.values()
-}
+GRAPH_VALUE_KEYS = {key: key for key in GRAPH_PINS.values()}
 
 RESET_PIN = 55
 TRANSPORT_CAPTURE_CONTROL_PIN = 66
@@ -331,13 +354,9 @@ TRANSPORT_CAPTURE_MAX_S = 30 * 60
 TRANSPORT_CAPTURE_ACTIVE_POLL_S = 1.0
 TRANSPORT_CAPTURE_IDLE_POLL_S = 15.0
 
+# Sensor pin maps above stay available to other clients and history graphs.
+# Live sensor tiles are sourced exclusively from matched V61/V62 records.
 ALL_READ_PINS = {}
-ALL_READ_PINS.update(GPS_PINS)
-for k, v in IMU_PINS.items():
-    ALL_READ_PINS[f"imu_{k}"] = v
-for k, v in INAV_PINS.items():
-    ALL_READ_PINS[f"inav_{k}"] = v
-ALL_READ_PINS.update(SENSOR_PINS)
 ALL_READ_PINS.update(MISC_PINS)
 ALL_READ_PINS.update(DIAG_PINS)
 
@@ -824,7 +843,7 @@ class DiagnosticEventMonitor:
 _event_journal = EventJournal(EVENT_CSV_PATH, JOURNAL_ALERT_QUEUE)
 _event_monitor = DiagnosticEventMonitor(_event_journal)
 _event_journal.log(
-    "DASHBOARD_STARTED", details=f"Dashboard v2.13; journal={EVENT_CSV_PATH.name}")
+    "DASHBOARD_STARTED", details=f"Dashboard v2.20; journal={EVENT_CSV_PATH.name}")
 
 # ============================================================
 # COLOR THEME
@@ -902,51 +921,21 @@ def write_pin(pin, value):
         return False
 
 
-def _timestamp_from_server(raw_timestamp):
-    """Accept Unix seconds, milliseconds, microseconds, or nanoseconds."""
-    value = float(raw_timestamp)
-    magnitude = abs(value)
-    if magnitude >= 1e17:
-        value /= 1e9
-    elif magnitude >= 1e14:
-        value /= 1e6
-    elif magnitude >= 1e11:
-        value /= 1e3
-    return datetime.fromtimestamp(value)
-
-
-def fetch_history(pin, hours):
-    """Return ``(points, error)`` for the requested server-side history."""
+def fetch_coherent_history(pin, hours):
+    """Fetch graph history from the same V61/V62 records as the tiles."""
     url = f"http://{BLYNK_SERVER}:{BLYNK_PORT}/{BLYNK_AUTH}/data/V{pin}"
     try:
-        r = _session().get(url, timeout=15)
-        if r.status_code != 200:
-            return [], f"HTTP {r.status_code}"
+        response = _session().get(url, timeout=15)
+        if response.status_code != 200:
+            return {}, f"HTTP {response.status_code}"
         try:
-            text = gzip.decompress(r.content).decode("utf-8", errors="ignore")
-        except Exception:
-            text = r.text
+            text = gzip.decompress(response.content).decode("utf-8", errors="replace")
+        except (OSError, EOFError):
+            text = response.text
+        now = datetime.now()
+        return parse_graph_history(text, pin, now - timedelta(hours=hours), now), None
     except Exception as exc:
-        return [], type(exc).__name__
-
-    cutoff = datetime.now() - timedelta(hours=hours)
-    points = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split(",")
-        if len(parts) < 2:
-            continue
-        try:
-            value = float(parts[0])
-            ts = _timestamp_from_server(parts[1])
-            if ts >= cutoff:
-                points.append((ts, value))
-        except Exception:
-            continue
-    points.sort(key=lambda p: p[0])
-    return points, None
+        return {}, type(exc).__name__
 
 
 # ============================================================
@@ -996,7 +985,7 @@ def wifi_color_for(quality):
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-DASHBOARD_VERSION = "2.13"
+DASHBOARD_VERSION = "2.20"
 
 app = ctk.CTk()
 app.title(f"Outdoor Air Quality Station — ESP32 Dashboard v{DASHBOARD_VERSION}")
@@ -1052,15 +1041,15 @@ def make_card(parent, side=None, **pack_kwargs):
 
 
 def add_tile(parent, icon, title, initial="N/A"):
-    """A small titled value tile. Returns the CTkLabel showing the value."""
-    tile = ctk.CTkFrame(parent, fg_color="#131b2b", corner_radius=10,
+    """A compact titled value tile. Returns the value label."""
+    tile = ctk.CTkFrame(parent, fg_color="#131b2b", corner_radius=7,
                          border_width=1, border_color=BORDER)
-    tile.pack(side="left", fill="both", expand=True, padx=5, pady=5)
+    tile.pack(side="left", fill="both", expand=True, padx=3, pady=2)
     ctk.CTkLabel(tile, text=f"{icon}  {title}", font=FONT_LABEL,
-                 text_color=TXT_SUB, anchor="w").pack(fill="x", padx=10, pady=(8, 0))
-    value_label = ctk.CTkLabel(tile, text=initial, font=FONT_VALUE,
-                                text_color=TXT_MAIN, anchor="w")
-    value_label.pack(fill="x", padx=10, pady=(0, 8))
+                 text_color=TXT_SUB, anchor="w", height=22).pack(fill="x", padx=7, pady=(3, 0))
+    value_label = ctk.CTkLabel(tile, text=initial, font=("Segoe UI", 15, "bold"),
+                                text_color=TXT_MAIN, anchor="w", height=23)
+    value_label.pack(fill="x", padx=7, pady=(0, 3))
     return value_label
 
 
@@ -1117,26 +1106,91 @@ section_title(body, "🫁", "Environment & Air Quality")
 sensor_grid = ctk.CTkFrame(body, fg_color="transparent")
 sensor_grid.pack(fill="x", padx=4)
 
-sensor_row1 = ctk.CTkFrame(sensor_grid, fg_color="transparent")
-sensor_row1.pack(fill="x", pady=2)
-v_temp = add_tile(sensor_row1, "🌡️", "Temperature")
-v_hum = add_tile(sensor_row1, "💧", "Humidity")
-v_co = add_tile(sensor_row1, "☁️", "CO")
-v_uvi = add_tile(sensor_row1, "☀️", "UV Index")
 
-sensor_row2 = ctk.CTkFrame(sensor_grid, fg_color="transparent")
-sensor_row2.pack(fill="x", pady=2)
-v_tvoc = add_tile(sensor_row2, "🧪", "TVOC")
-v_eco2 = add_tile(sensor_row2, "🫧", "eCO2")
-v_aqi = add_tile(sensor_row2, "📈", "AQI (1-5)")
-v_dust = add_tile(sensor_row2, "🌫️", "Dust")
+def compact_sensor_group(parent, title, columns=2):
+    """A compact, bordered group of label/value rows for one sensor."""
+    card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=10,
+                        border_width=1, border_color=BORDER)
+    ctk.CTkLabel(card, text=title, font=FONT_SECTION, text_color=ACCENT,
+                 anchor="w", height=25).pack(fill="x", padx=10, pady=(5, 1))
+    fields = ctk.CTkFrame(card, fg_color="transparent")
+    fields.pack(fill="both", expand=True, padx=8, pady=(0, 5))
+    for col in range(columns):
+        fields.grid_columnconfigure(col, weight=1, uniform="fields")
+    fields._compact_columns = columns
+    fields._compact_count = 0
+    return card, fields
 
-sensor_row3 = ctk.CTkFrame(sensor_grid, fg_color="transparent")
-sensor_row3.pack(fill="x", pady=2)
-v_sound = add_tile(sensor_row3, "🔊", "Sound")
-v_heater = add_tile(sensor_row3, "🔥", "CO Heater V")
-v_co_phase = add_tile(sensor_row3, "🔁", "CO Phase")
-v_co_raw = add_tile(sensor_row3, "📟", "CO Raw ADC")
+
+def compact_sensor_value(parent, title, initial="N/A", primary=False):
+    index = parent._compact_count
+    parent._compact_count += 1
+    field = ctk.CTkFrame(parent, fg_color="#182b3d" if primary else "#131b2b", corner_radius=5, height=30)
+    field.grid(row=index // parent._compact_columns, column=index % parent._compact_columns,
+               sticky="ew", padx=2, pady=2)
+    ctk.CTkLabel(field, text=title, font=FONT_LABEL, text_color=TXT_SUB,
+                 anchor="w", height=24).pack(side="left", padx=(7, 5))
+    value = ctk.CTkLabel(field, text=initial, font=("Segoe UI", 16 if primary else 13, "bold"),
+                         text_color=TXT_MAIN, anchor="e", height=24)
+    value.pack(side="right", padx=(2, 7))
+    return value
+
+
+co_card, co_fields = compact_sensor_group(sensor_grid, "☁️  CO sensor", 4)
+co_card.pack(fill="x", padx=4, pady=3)
+v_co = compact_sensor_value(co_fields, "CO (not calibrated)", primary=True)
+co_primary_title = next(widget for widget in v_co.master.winfo_children() if widget is not v_co)
+v_co_phase = compact_sensor_value(co_fields, "Phase")
+v_heater = compact_sensor_value(co_fields, "Heater V (est.)")
+v_co_pwm_duty = compact_sensor_value(co_fields, "PWM duty")
+v_co_raw = compact_sensor_value(co_fields, "Raw ADC")
+v_co_sense_mv = compact_sensor_value(co_fields, "A0 ADC mV")
+v_co_sensor_v = compact_sensor_value(co_fields, "A0 voltage")
+v_co_cal = compact_sensor_value(co_fields, "CO calibration")
+v_co_heater_adc = compact_sensor_value(co_fields, "A1 GPIO39 V")
+v_co_a1_node = compact_sensor_value(co_fields, "A1 node V")
+v_co_a1_off = compact_sensor_value(co_fields, "A1 off V")
+v_co_a1_on = compact_sensor_value(co_fields, "A1 full-on V")
+v_co_trend = compact_sensor_value(co_fields, "Signal change")
+v_co_baseline = compact_sensor_value(co_fields, "Baseline ADC")
+v_co_reference = compact_sensor_value(co_fields, "Reference (assumed)")
+co_reference_title = next(widget for widget in v_co_reference.master.winfo_children() if widget is not v_co_reference)
+v_co_relative_index = compact_sensor_value(co_fields, "Signal index")
+
+sensor_groups = ctk.CTkFrame(sensor_grid, fg_color="transparent")
+sensor_groups.pack(fill="x", padx=2)
+for column in range(3):
+    sensor_groups.grid_columnconfigure(column, weight=1, uniform="sensor_groups")
+
+climate_card, climate_fields = compact_sensor_group(sensor_groups, "🌡️  Temperature & humidity", 1)
+climate_card.grid(row=0, column=0, sticky="nsew", padx=3, pady=3)
+v_temp = compact_sensor_value(climate_fields, "Temperature", primary=True)
+v_hum = compact_sensor_value(climate_fields, "Humidity", primary=True)
+
+voc_card, voc_fields = compact_sensor_group(sensor_groups, "🧪  Air quality (ENS160)", 1)
+voc_card.grid(row=0, column=1, sticky="nsew", padx=3, pady=3)
+v_tvoc = compact_sensor_value(voc_fields, "TVOC", primary=True)
+v_eco2 = compact_sensor_value(voc_fields, "eCO2", primary=True)
+v_aqi = compact_sensor_value(voc_fields, "AQI (1–5)", primary=True)
+
+sound_card, sound_fields = compact_sensor_group(sensor_groups, "🔊  Sound", 1)
+sound_card.grid(row=0, column=2, sticky="nsew", padx=3, pady=3)
+v_sound = compact_sensor_value(sound_fields, "Sound level", primary=True)
+
+uv_card, uv_fields = compact_sensor_group(sensor_groups, "☀️  UV", 1)
+uv_card.grid(row=1, column=0, sticky="nsew", padx=3, pady=3)
+v_uvi = compact_sensor_value(uv_fields, "UV index", primary=True)
+v_uv_raw_adc = compact_sensor_value(uv_fields, "Raw ADC")
+v_uv_mv = compact_sensor_value(uv_fields, "Output mV")
+
+dust_card, dust_fields = compact_sensor_group(sensor_groups, "🌫️  Dust", 1)
+dust_card.grid(row=1, column=1, sticky="nsew", padx=3, pady=3)
+v_dust = compact_sensor_value(dust_fields, "Dust", primary=True)
+v_dust_raw_adc = compact_sensor_value(dust_fields, "Raw ADC")
+v_dust_sensor_v = compact_sensor_value(dust_fields, "Output V (est.)")
+v_dust_pulse_on = compact_sensor_value(dust_fields, "LED on ADC")
+v_dust_pulse_off = compact_sensor_value(dust_fields, "LED off ADC")
+v_dust_pulse_delta = compact_sensor_value(dust_fields, "On − off ADC")
 
 # ============================================================
 # SECTION 2b — V61 / V62 MESSAGES
@@ -1145,6 +1199,14 @@ v_co_raw = add_tile(sensor_row3, "📟", "CO Raw ADC")
 section_title(body, "💬", "Messages")
 
 msgs_v61_v62_card = make_card(body, fill="x", padx=8, pady=(0, 6))
+message_capture_bar = ctk.CTkFrame(msgs_v61_v62_card, fg_color="transparent")
+message_capture_bar.pack(fill="x", padx=12, pady=(8, 0))
+button_capture_csv = ctk.CTkButton(message_capture_bar, text="Save V61/V62 CSV",
+                                   width=180, command=lambda: _toggle_telemetry_capture())
+button_capture_csv.pack(side="right")
+label_capture_csv = ctk.CTkLabel(message_capture_bar, text="CSV capture off",
+                                  font=FONT_LABEL, text_color=TXT_SUB)
+label_capture_csv.pack(side="right", padx=12)
 
 ctk.CTkLabel(msgs_v61_v62_card, text="📨  Message (V61)", font=FONT_LABEL,
              text_color=TXT_SUB).pack(anchor="w", padx=12, pady=(10, 2))
@@ -1618,6 +1680,7 @@ _live_graph_points = {
 }
 _last_live_graph_sample = 0.0
 _graph_source_note = "waiting for data"
+_graph_hover_items = {}
 
 
 def trigger_graph_refresh():
@@ -1661,7 +1724,9 @@ def _record_live_graph_samples(values, now_monotonic):
             value = float(values.get(key))
         except (TypeError, ValueError):
             continue
-        if value <= UNAVAILABLE_THRESHOLD:
+        if not math.isfinite(value) or value < 0:
+            continue
+        if key == "co_relative_index" and _as_float(values, "co_trend_state") != 1:
             continue
         pending.append((pin, (sample_time, value)))
 
@@ -1678,32 +1743,28 @@ def _graph_worker(hours):
     fetched = {}
     errors = []
     try:
-        for name, pin in GRAPH_ORDER:
-            points, error = fetch_history(pin, hours)
-            fetched[pin] = points
+        for pin in (61, 62):
+            values, error = fetch_coherent_history(pin, hours)
             if error:
-                errors.append(f"{name}: {error}")
-
+                errors.append(f"V{pin}: {error}")
+            else:
+                fetched.update(values)
+        # Preserve the last successful history for any unavailable endpoint.
         with _graph_lock:
             _graph_history_cache.update(fetched)
-
-        results = [
-            (name, _combined_graph_points(pin, hours))
-            for name, pin in GRAPH_ORDER
-        ]
-        archived_count = sum(len(points) for points in fetched.values())
+        results = [(name, _combined_graph_points(key, hours))
+                   for name, key in GRAPH_ORDER]
         if errors:
-            _graph_source_note = "live data; server history unavailable"
-        elif archived_count == 0:
-            _graph_source_note = "live data; server history has no recent points"
+            _graph_source_note = "partial history + live data"
+        elif not any(fetched.values()):
+            _graph_source_note = "live data; no recent V61/V62 history"
         else:
-            _graph_source_note = "server history + live data"
+            _graph_source_note = "V61/V62 history + live data"
         _result_queue.put(("graph", (results, hours, _graph_source_note)))
     except Exception as exc:
         _graph_source_note = f"graph refresh failed: {type(exc).__name__}"
         _result_queue.put(("graph_error", _graph_source_note))
     finally:
-        # An exception must not leave all future graph refreshes suppressed.
         with _graph_lock:
             _graph_busy = False
 
@@ -1719,6 +1780,7 @@ def _redraw_graph_from_cache():
 
 
 def _apply_graph_data(results, hours, source_note=""):
+    _graph_hover_items.clear()
     for idx, (name, points) in enumerate(results):
         ax = axes.flat[idx]
         ax.clear()
@@ -1739,6 +1801,13 @@ def _apply_graph_data(results, hours, source_note=""):
             ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt_str))
             for label in ax.get_xticklabels():
                 label.set_rotation(25)
+            annotation = ax.annotate("", xy=(0, 0), xytext=(12, 12),
+                textcoords="offset points", color=TXT_MAIN, fontsize=9,
+                bbox=dict(boxstyle="round,pad=0.4", fc=CARD, ec=BORDER, alpha=0.97),
+                arrowprops=dict(arrowstyle="->", color=TXT_SUB), zorder=10)
+            annotation.set_visible(False)
+            _graph_hover_items[ax] = (name, xs, np.asarray(mdates.date2num(xs)),
+                                      np.asarray(ys, dtype=float), annotation)
         else:
             ax.set_title(f"{name} — no data", fontsize=11, fontweight="bold")
             ax.text(0.5, 0.5, "No history yet", ha="center", va="center",
@@ -1751,11 +1820,52 @@ def _apply_graph_data(results, hours, source_note=""):
         text_color=TXT_DIM)
 
 
+def _graph_hover(event):
+    """Show the nearest sample in time while the pointer is over a plot."""
+    changed = False
+    for ax, (name, times, xnums, values, annotation) in _graph_hover_items.items():
+        index = None
+        if event.inaxes is ax and event.x is not None and event.y is not None:
+            pixels = ax.transData.transform(np.column_stack((xnums, values)))
+            # A graph may contain sparse samples: choose the nearest time
+            # across its full height, not only when the cursor hits a marker.
+            index = int(np.argmin(np.abs(pixels[:, 0] - event.x)))
+        if index is None:
+            if annotation.get_visible():
+                annotation.set_visible(False)
+                changed = True
+            continue
+        value_text = f"{values[index]:.4f}".rstrip("0").rstrip(".")
+        text = f"{name}\n{times[index]:%Y-%m-%d %H:%M:%S}\n{value_text}"
+        if not annotation.get_visible() or annotation.get_text() != text:
+            annotation.xy = (xnums[index], values[index])
+            point_x, point_y = ax.transData.transform(annotation.xy)
+            right_edge = point_x > ax.bbox.x1 - 150
+            top_edge = point_y > ax.bbox.y1 - 75
+            annotation.set_position((-12 if right_edge else 12, -12 if top_edge else 12))
+            annotation.set_horizontalalignment("right" if right_edge else "left")
+            annotation.set_verticalalignment("top" if top_edge else "bottom")
+            annotation.set_text(text)
+            annotation.set_visible(True)
+            changed = True
+    if changed:
+        graph_canvas.draw_idle()
+
+
+graph_canvas.mpl_connect("motion_notify_event", _graph_hover)
+
+
 # ============================================================
 # FAST POLL (background thread, queue -> main thread)
 # ============================================================
 
 _result_queue = queue.Queue()
+_telemetry_capture = CsvCapture()
+_coherent_snapshot = {}
+_coherent_snapshot_at = 0.0
+_coherent_raw_values = {}
+COHERENT_POLL_INTERVAL_S = 5.0
+COHERENT_DISPLAY_TIMEOUT_S = 18.0
 
 # Shared live-data watchdog.  This is deliberately separate from the GUI
 # thread so the dashboard can keep rendering values even if a status endpoint
@@ -1832,6 +1942,28 @@ def _poll_data_worker():
 
         _result_queue.put(("data", values))
         threading.Event().wait(FAST_POLL_MS / 1000.0)
+
+
+def _poll_coherent_worker():
+    """Poll only the two coherent sensor records, each on its own request."""
+    previous_key = None
+    while True:
+        started = time.monotonic()
+        v61 = read_pin(61)
+        v62 = read_pin(62)
+        parsed = parse_pair(v61, v62)
+        if parsed is not None:
+            key, snapshot = parsed
+            # A retained server value is a baseline, not evidence of live data.
+            if previous_key is not None and key != previous_key:
+                _record_live_graph_samples(snapshot, time.monotonic())
+                try:
+                    _telemetry_capture.append(key, snapshot, _utc_now_text())
+                except OSError as exc:
+                    _result_queue.put(("capture_error", str(exc)))
+                _result_queue.put(("coherent", snapshot))
+            previous_key = key
+        threading.Event().wait(max(0.05, COHERENT_POLL_INTERVAL_S - (time.monotonic() - started)))
 
 
 def _parse_blynk_bool(text):
@@ -2039,6 +2171,12 @@ def _poll_queue():
             kind, payload = _result_queue.get_nowait()
             if kind == "data":
                 _apply_values(payload)
+            elif kind == "coherent":
+                _apply_coherent_snapshot(payload)
+            elif kind == "capture_error":
+                button_capture_csv.configure(text="Save V61/V62 CSV")
+                label_capture_csv.configure(text="CSV capture stopped", text_color=RED)
+                messagebox.showerror("CSV capture stopped", payload)
             elif kind == "heartbeat":
                 _apply_heartbeat(payload)
             elif kind == "status":
@@ -2115,7 +2253,10 @@ def _refresh_health_core():
         elif flags & 256:
             show("CO", "UNAVAILABLE", TXT_SUB)
         else:
-            show("CO", "NO FAULT", TXT_SUB)
+            co_raw = _as_float(_last_values, "co_raw")
+            co_reading = co_raw is not None and math.isfinite(co_raw) and 2 < co_raw < 4093
+            show("CO", "NO FAULT" if co_reading else "NO DATA",
+                 GREEN if co_reading else TXT_SUB)
         # The firmware no longer publishes a separate NO2 sensor status.
         show("NO₂", "NOT MONITORED", TXT_SUB)
     else:
@@ -2350,8 +2491,60 @@ def _fresh_location(values, source, lat_key, lng_key):
     return coords if _device_connected and source in _location_fresh_sources else None
 
 
+def _toggle_telemetry_capture():
+    if _telemetry_capture.active:
+        path = _telemetry_capture.stop()
+        button_capture_csv.configure(text="Save V61/V62 CSV")
+        label_capture_csv.configure(text="CSV saved", text_color=TXT_SUB)
+        if path:
+            messagebox.showinfo("CSV capture saved", f"Saved matched records to:\n{path}")
+        return
+    filename = filedialog.asksaveasfilename(
+        title="Save V61/V62 stream", defaultextension=".csv",
+        initialfile=f"airquality-v61-v62-{datetime.now():%Y%m%d-%H%M%S}.csv",
+        filetypes=[("CSV files", "*.csv")])
+    if not filename:
+        return
+    try:
+        _telemetry_capture.start(filename)
+    except (OSError, RuntimeError) as exc:
+        messagebox.showerror("Could not start CSV capture", str(exc))
+        return
+    button_capture_csv.configure(text="Stop CSV capture")
+    label_capture_csv.configure(text="● Recording matched V61/V62", text_color=RED)
+
+
+def _expire_coherent_snapshot():
+    global _coherent_snapshot, _coherent_snapshot_at, _displayed_message_pair_key
+    if (_coherent_snapshot_at and
+            time.monotonic() - _coherent_snapshot_at > COHERENT_DISPLAY_TIMEOUT_S):
+        _coherent_snapshot, _coherent_snapshot_at = {}, 0.0
+        _pending_message_pair["msg_v61"] = None
+        _pending_message_pair["msg_v62"] = None
+        _displayed_message_pair_key = None
+        v_msg_v61.configure(text="—")
+        v_msg_v62.configure(text="—")
+        _apply_values(_coherent_raw_values)
+    app.after(1000, _expire_coherent_snapshot)
+
+
+def _apply_coherent_snapshot(snapshot):
+    global _coherent_snapshot, _coherent_snapshot_at
+    _coherent_snapshot = dict(snapshot)
+    _coherent_snapshot_at = time.monotonic()
+    _apply_values(_coherent_raw_values)
+
+
 def _apply_values(values):
-    global _last_values
+    global _last_values, _coherent_raw_values
+    _coherent_raw_values = dict(values)
+    values = dict(values)
+    # Never substitute individual pin values when the paired stream is stale.
+    values.update({key: None for key in SENSOR_FIELDS})
+    if _coherent_snapshot_at and time.monotonic() - _coherent_snapshot_at <= COHERENT_DISPLAY_TIMEOUT_S:
+        values.update(_coherent_snapshot)
+    else:
+        values["msg_v61"] = values["msg_v62"] = None
     _last_values = values
     _refresh_health_core()
 
@@ -2403,7 +2596,18 @@ def _apply_values(values):
     # ---- Sensors ----
     v_temp.configure(text=fmt(values.get("temperature"), " °C"))
     v_hum.configure(text=fmt(values.get("humidity"), " %"))
-    v_co.configure(text=fmt(values.get("co_ppm"), " ppm"))
+    trend_state = _as_float(values, "co_trend_state")
+    co_reference = _as_float(values, "co_reference_ppm")
+    is_default_reference = co_reference is None or co_reference <= UNAVAILABLE_THRESHOLD or co_reference == 2.0
+    co_primary_title.configure(text="CO (not calibrated)" if is_default_reference else "CO")
+    co_reference_title.configure(text="Reference (assumed)" if is_default_reference else "Reference")
+    if trend_state == 0:
+        co_text = "Warming"
+    elif trend_state == 1:
+        co_text = fmt(values.get("co_relative_index"), " rel." if is_default_reference else "", 2)
+    else:
+        co_text = "N/A"
+    v_co.configure(text=co_text)
     v_uvi.configure(text=fmt(values.get("uvi")))
     v_tvoc.configure(text=fmt(values.get("tvoc"), " ppb", 0))
     v_eco2.configure(text=fmt(values.get("eco2"), " ppm", 0))
@@ -2411,10 +2615,40 @@ def _apply_values(values):
     v_dust.configure(text=fmt(values.get("dust"), " mg/m³", 3))
     v_sound.configure(text=fmt(values.get("sound_db"), " dB"))
     v_heater.configure(text=fmt(values.get("co_heater_v"), " V", 2))
+    a1_node_v = _as_float(values, "co_a1_node_v")
+    a1_valid = a1_node_v is not None and a1_node_v > UNAVAILABLE_THRESHOLD
+    v_co_heater_adc.configure(text=fmt(a1_node_v / 2.0 if a1_valid else None, " V", 3))
+    v_co_a1_node.configure(text=fmt(a1_node_v, " V", 3))
+    v_co_a1_off.configure(text=fmt(values.get("co_a1_off_v"), " V", 3))
+    v_co_a1_on.configure(text=fmt(values.get("co_a1_on_v"), " V", 3))
     v_co_phase.configure(text=("HEAT" if _as_float(values, "co_phase") == 1
                                 else "MEASURE" if _as_float(values, "co_phase") == 0
+                                else "CALIBRATING" if _as_float(values, "co_phase") == 2
+                                else "FAULT" if _as_float(values, "co_phase") == 3
                                 else "N/A"))
     v_co_raw.configure(text=fmt(values.get("co_raw"), "", 0))
+    v_uv_raw_adc.configure(text=fmt(values.get("uv_raw_adc"), "", 0))
+    v_uv_mv.configure(text=fmt(values.get("uv_mv"), " mV", 0))
+    v_dust_raw_adc.configure(text=fmt(values.get("dust_raw_adc"), "", 0))
+    v_dust_sensor_v.configure(text=fmt(values.get("dust_sensor_v"), " V", 3))
+    v_dust_pulse_on.configure(text=fmt(values.get("dust_pulse_on_adc"), "", 0))
+    v_dust_pulse_off.configure(text=fmt(values.get("dust_pulse_off_adc"), "", 0))
+    dust_delta = _as_float(values, "dust_pulse_delta")
+    v_dust_pulse_delta.configure(text=f"{dust_delta:+.0f}" if dust_delta is not None else "N/A")
+    v_co_sense_mv.configure(text=fmt(values.get("co_sense_mv"), " mV", 0))
+    v_co_sensor_v.configure(text=fmt(values.get("co_sensor_v"), " V", 3))
+    v_co_pwm_duty.configure(text=fmt(values.get("co_pwm_duty"), " / 255", 0))
+    calibration = _as_float(values, "co_cal_configured")
+    v_co_cal.configure(text="Configured" if calibration == 1 else
+                        "Not calibrated" if calibration == 0 else "N/A")
+    v_co_trend.configure(text="Warming" if trend_state == 0 else
+                         fmt(values.get("co_trend_pct"), " %", 1))
+    v_co_baseline.configure(text=fmt(values.get("co_baseline_raw"), "", 0))
+    reference_text = (f"{co_reference:.7f}".rstrip("0").rstrip(".") + " ppm"
+                      if co_reference is not None and co_reference > UNAVAILABLE_THRESHOLD else "N/A")
+    v_co_reference.configure(text=reference_text)
+    v_co_relative_index.configure(text="Warming" if trend_state == 0 else
+                                  fmt(values.get("co_relative_index"), "", 2))
 
     # ---- Debug / diagnostics ----
     # Replace the current widgets in-place. Do not append new messages/labels.
@@ -2507,11 +2741,14 @@ _NUMERIC_TILES = [
     v_imu_roll, v_imu_pitch, v_imu_yaw, v_imu_temp,
     v_inav_speed, v_inav_heading, v_inav_alt,
     v_temp, v_hum, v_co, v_uvi, v_tvoc, v_eco2, v_aqi, v_dust,
-    v_sound, v_heater, v_co_raw,
+    v_sound, v_heater, v_co_heater_adc, v_co_a1_node, v_co_a1_off, v_co_a1_on, v_co_raw,
+    v_uv_raw_adc, v_uv_mv, v_dust_raw_adc, v_dust_sensor_v,
+    v_dust_pulse_on, v_dust_pulse_off, v_dust_pulse_delta,
+    v_co_sense_mv, v_co_sensor_v, v_co_pwm_duty, v_co_trend, v_co_baseline, v_co_reference, v_co_relative_index,
 ]
 
 _TEXT_LABELS = [
-    v_gps_pps, v_inav_state, v_co_phase,
+    v_gps_pps, v_inav_state, v_co_phase, v_co_cal,
     v_eng_msg, v_msg_v61, v_msg_v62, v_app_telem_rnd,
     v_reset_reason, v_rtc_checkpoint,
 ]
@@ -2520,6 +2757,8 @@ _TEXT_LABELS = [
 def clear_dashboard():
     """Reset all displayed values to 0.0 (numeric) / NaN (text) locally."""
     global _displayed_message_pair_key, _last_values
+    global _coherent_snapshot, _coherent_snapshot_at, _coherent_raw_values
+    _coherent_snapshot, _coherent_snapshot_at, _coherent_raw_values = {}, 0.0, {}
     _last_values = {}
     _refresh_health_core()
     _pending_message_pair["msg_v61"] = None
@@ -2530,6 +2769,8 @@ def clear_dashboard():
 
     for label in _TEXT_LABELS:
         label.configure(text=TXT_NA, text_color=TXT_MAIN)
+    # CO has no valid measurement until a fresh coherent sensor record arrives.
+    v_co.configure(text="N/A", text_color=TXT_MAIN)
 
     for key, (label_widget, unit) in diag_value_labels.items():
         if key in ("i2c_device", "i2c_op"):
@@ -2552,6 +2793,8 @@ def clear_dashboard():
 
 clear_dashboard()
 threading.Thread(target=_poll_worker, daemon=True).start()
+threading.Thread(target=_poll_coherent_worker, daemon=True).start()
+app.after(1000, _expire_coherent_snapshot)
 app.after(200, _poll_queue)
 app.after(1000, _transport_capture_clock_tick)
 

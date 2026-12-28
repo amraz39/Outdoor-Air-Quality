@@ -4,9 +4,12 @@ __pycache__/
 *.pyo
 venv/
 .venv/
-.env/
+.env
+.env.*/
+.env.*
 
 # Build and distribution
+aq_dashboard-v*.exe
 build/
 dist/
 *.spec
@@ -23,7 +26,8 @@ dist/
 backup/
 library-backups/
 
-# Logs and reports
+# Logs, exported sensor data, and reports
+*.[cC][sS][vV]
 *.log
 reports/
 blynk_history_*.csv
@@ -41,18 +45,16 @@ HOW_TO_*.txt
 *.png
 *.cddx
 
-# Security keys
-privkey.pem
-user.pem
+# Security keys and local credentials
+secrets.h
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Project-specific
+.blynk-patch/
 ESP32_TEST
 simulation/
 diag/
 *.service
-
-# Exception: Keep Blynk library headers
-*.h
-!BLYNK_LIB/src/**/*.h
-
-

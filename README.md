@@ -1,7 +1,7 @@
 # Outdoor Air Quality Station — ESP32
 
-Current firmware: **v3.9.229**
-Current Windows dashboard: **v2.13** (`aq_dashboard.py`)
+Current firmware: **v3.9.239**
+Current Windows dashboard: **v2.20** (`aq_dashboard.py`)
 Target board package: **Arduino-ESP32 3.3.12**
 Backend: **self-hosted Blynk 0.41.18 / legacy Blynk protocol 0.6.1**
 Primary sketch: `AirQualityOutdoor_ESP32_Blynk.ino`
@@ -14,7 +14,11 @@ stream; Core 1 owns sensors and immutable snapshot production.
 
 ## Current status
 
-v3.9.229 is the retained field baseline. The underlying intermittent one-way
+Dashboard v2.20 uses V61/V62 history and matched live samples for all four graphs. Dust graphs the same published concentration as the dust tile; the CO graph shows the signal index rather than calibrated ppm. Hover over a plotted point to see its time and value. CO health is green when its raw reading is available and no CO fault is reported.
+
+Dashboard v2.19 highlights the CO signal index after warm-up. Its main label says “CO (not calibrated)” when the assumed reference is 2.0 and “CO” for a custom reference. Changing the reference does not calibrate the sensor: the value remains a signal index, not measured ppm, and the separate CO calibration status is unchanged. Dashboard v2.18 presents compact sensor panels with the primary values highlighted and diagnostics in the same panels. It groups CO fields and displays the separately transmitted A1 node, its ADC-side estimate, and the learned off/full-on endpoints. Firmware v3.9.237 learns those endpoints in RAM at startup, starts with two seconds off followed by the first 60-second heat phase, and estimates heater voltage as the learned off-node voltage minus the current A1 node voltage. It adjusts PWM toward 1.4 V in the subsequent measurement phase. Invalid endpoints, or A1 staying more than 0.30 V beyond the learned range for 3 seconds, disable heater PWM and report a fault until reboot. Endpoint-based voltage is an estimate, not a direct measurement across heater terminals; actual supply and board loading can affect it. Calibration restarts after each boot.
+
+v3.9.236 adds an independent Core 1 dust sampling task: three readings about 10 ms apart are averaged roughly once per second. It targets a 320 µs LED pulse and retains the existing conversion and LED-on/off diagnostics. Actual timing depends on scheduling and shared ADC access. v3.9.235 adds a dust LED-on/off ADC comparison. v3.9.234 adds coherent sensor diagnostics and a warm-up-gated relative CO signal index. v3.9.233 reads the UV output on GPIO35 without a reference pin and adds optional UV and dust diagnostics. v3.9.232 adds prioritized connection and sensor status to the LEDs and a local three-level air indicator. v3.9.231 enabled the wired MQ-7 and GP2Y1010 sensors. v3.9.230 moved the GPS diagnostic switch to `secrets.h`; v3.9.229 is the retained field baseline. The underlying intermittent one-way
 ESP32-to-server TCP loss is not fixed, but this version has produced the best
 operational result: it detects an exact unanswered Blynk application or
 protocol checkpoint at 12 seconds and immediately performs a controlled full
@@ -45,14 +49,14 @@ The important behavior is:
 - The persistent Blynk TCP connection carries login, inbound commands,
   PING/PONG and paced application `virtualWrite()` traffic.
 - V4, dashboard and diagnostic pins use the bounded Blynk transmit queue;
-  V61/V62 use `PUT /{token}/telemetry/batch` on an independent persistent HTTP
+  V61/V62 use `PUT /{token}/telemetry/coherent` on an independent persistent HTTP
   connection.
 - Ordinary virtual pins retain the bounded 64-slot coalescing queue. Stale
   same-pin values are replaced before paced delivery through Blynk.
 - V4 remains a small non-repeating value generated every second and receives
   first priority in the Blynk transmit queue.
 - V61 and V62 are produced from one immutable Core-1 snapshot, committed
-  together by HTTP every second, and retain an identical GPS/device timestamp
+  together by HTTP on a five-second success interval, and retain an identical GPS/device timestamp
   key.
 - Exact tracked Blynk application acknowledgements and protocol PING responses
   provide end-to-end evidence. Either exact request remaining unanswered for
@@ -177,38 +181,41 @@ large bursts. One exact application acknowledgement is tracked at a time. If
 that request remains unanswered, later application writes are stopped so the
 failure can be measured without growing the TCP backlog.
 
-### Outbound telemetry HTTP batch stream
+### Outbound coherent telemetry HTTP stream
 
 Core 1 seals V61/V62 from the same immutable snapshot. Core 0 sends the pair on
-the independent persistent HTTP connection once per second. This stream also
+the independent persistent HTTP connection at a five-second interval after successful sends. This stream also
 provides independent evidence about whether a failure is Blynk-only or affects
 the wider ESP32 TCP transmit path.
 
 ```http
-PUT /<token>/telemetry/batch HTTP/1.1
+PUT /<token>/telemetry/coherent HTTP/1.1
 Connection: keep-alive
 Content-Type: application/json
 
-["61","<V61 CSV>","62","<V62 CSV>"]
+["<V61 CSV>","<V62 CSV>"]
 ```
 
 V61 fields:
 
 ```text
 gpsUnix,deviceMs,lat,lng,sats,hdop,gpsFix,co,coRaw,heaterV,
-coPhase,coFault,coNoSensor,tvoc,eCO2,aqi,uvi,sound,dust
+coPhase,coFault,coNoSensor,tvoc,eCO2,aqi,uvi,sound,dust,
+uvRaw,uvMv,dustRaw,dustV,dustPulseOn,dustPulseOff,dustPulseMs
 ```
 
 V62 fields:
 
 ```text
 gpsUnix,deviceMs,temp,hum,ensFault,roll,pitch,yaw,imuTemp,imuOk,
-pps,inavState,inavLat,inavLng,inavAlt,inavSpeed,inavHeading,status,rssi,wifiQuality
+pps,inavState,inavLat,inavLng,inavAlt,inavSpeed,inavHeading,status,rssi,wifiQuality,
+coSenseMv,coSensorV,coPwmDuty,coCalConfigured,coTrendPct,coBaselineRaw,
+coReferencePpm,coTrendState,coRelativeIndex
 ```
 
-The server validates the pair, stores the complete request under one timestamp,
+The server accepts two telemetry strings and stores the complete request under one timestamp,
 and pushes updates to active applications without reflecting them back to the
-hardware connection. The HTTP client reuses a connection for at most 60
+hardware connection. The HTTP client reuses a connection for at most 40
 requests, then rotates it preventively. Its transaction timeout is 5 seconds;
 repeated failures open a 90-second circuit breaker. An exact Blynk request
 overdue by 10 seconds temporarily isolates this HTTP path; after the v3.9.229
@@ -279,7 +286,7 @@ BMI160 is driven directly through I2C registers. INMP441 uses the ESP-IDF 5.x st
 
 ## Credentials
 
-Create `secrets.h` beside the INO and do not commit it:
+Create `secrets.h` beside the INO and do not commit it. The file is ignored by Git; the other project headers are included normally. CSV exports are also ignored because they may contain sensor history and GPS coordinates:
 
 ```cpp
 #pragma once
@@ -288,13 +295,22 @@ Create `secrets.h` beside the INO and do not commit it:
 #define BLYNK_AUTH   "YourLegacyBlynkToken"
 #define BLYNK_SERVER "YOUR_BLYNK_SERVER_IP"
 #define BLYNK_PORT   8084
+#define GPS_DEBUG_PRINTOUT false
+#define ANALOG_DEBUG_PRINTOUT false
+const float CO_initial_ppm = 2.0f;
 ```
+
+`CO_initial_ppm` sets the assumed starting reference for the CO signal index. It does not calibrate the sensor or make the index a measured CO concentration.
+
+Set `GPS_DEBUG_PRINTOUT` to `true` to print GPS UART diagnostics and captured raw NMEA sentences to the Serial Monitor. It defaults to `false`; upload the sketch after changing it.
+
+Set `ANALOG_DEBUG_PRINTOUT` to `true` for UV and dust raw ADC readings, calibrated UV millivolts, and the current estimated dust output voltage every five seconds. The voltage is an uncalibrated estimate; the switch defaults to `false` when omitted. Upload the sketch after changing it.
 
 This firmware targets the self-hosted legacy server, not current Blynk Cloud. Do not add Blynk IoT template definitions.
 
 ## Windows dashboard (`aq_dashboard.py`)
 
-Dashboard v2.13 is a read-mostly Windows monitoring application for the local legacy Blynk server. It displays the current sensor/navigation values, the coherent V61/V62 record, diagnostics, maps and bounded history graphs. All Tk widget changes are applied on the main GUI thread; independent HTTP workers have their own `requests.Session` instances.
+Dashboard v2.20 is a read-mostly Windows monitoring application for the local legacy Blynk server. It displays the current sensor/navigation values, the coherent V61/V62 record, diagnostics, maps and bounded history graphs. All Tk widget changes are applied on the main GUI thread; independent HTTP workers have their own `requests.Session` instances.
 
 Install the required packages:
 
@@ -305,7 +321,7 @@ python -m pip install requests customtkinter matplotlib numpy tkintermapview
 Run the dashboard from the project directory so it can read the same `secrets.h` used by the firmware:
 
 ```powershell
-cd C:/Users/<user>\Documents\Arduino\AirQualityOutdoor_ESP32_Blynk
+cd 'C:\path\to\AirQualityOutdoor_ESP32_Blynk'
 python .\aq_dashboard.py
 ```
 
@@ -362,8 +378,7 @@ and application activity check, not independent proof that both CPU cores are
 healthy. GPS, IMU and ENS160 use V20 subsystem flags; its environmental flag
 is shared by ENS160 and AHT2x. AHT2x, sound, UV and dust show **Reading** when
 their published values are available; a reading alone does not prove sensor
-health or freshness. Unavailable readings are neutral. CO shows a reported
-fault or unavailable status from V20; no fault is not proof of sensor health.
+health or freshness. Unavailable readings are neutral. CO shows green when a valid raw reading is available and no fault is reported; this is not proof of accurate concentration measurement. CO faults and missing-sensor flags still take priority.
 NO₂ is not monitored by this firmware. Blynk can retain old sensor values, so
 the indicators become unknown when live telemetry is lost.
 
@@ -371,16 +386,21 @@ the indicators become unknown when live telemetry is lost.
 
 | Dashboard activity | Rate | Scope |
 |---|---:|---|
-| V4 health poll and `DIAG (App/Telem. RND# Alive)` | 1 second | This is the only data widget redrawn by the one-second path. |
-| Full virtual-pin data sweep | 5 seconds plus HTTP duration | All ordinary sensor, navigation, message and diagnostic widgets. |
+| V4 health poll and `DIAG (App/Telem. RND# Alive)` | 1 second | Dedicated connection-health path. |
+| Matched V61/V62 sensor and navigation poll | Approximately 5 seconds | One snapshot updates all sensor and navigation groups together, matching the firmware HTTP period. |
+| Other diagnostic pin sweep | 5 seconds plus HTTP duration | Engineering messages and diagnostic widgets. |
 | Live graph drawing | 5 seconds | Redraws already cached samples. |
-| Server history refresh | 60 seconds | Retrieves historical graph data. |
+| Server history refresh | 60 seconds | Retrieves graph history from V61/V62. |
 
-V4 is intentionally removed from the five-second full-data sweep to avoid duplicate reads and competing widget updates. Other firmware publication rates remain independent; a dashboard poll reads the newest value cached by Blynk and does not imply that every intermediate publication was observed.
+Graph history is fetched from V61/V62; live samples come from advancing matched pairs and are retained in memory every 30 seconds. CO signal-index history starts when that field is available; older calibrated CO ppm data is not mixed into it. If the server has no history for a period, the graph only shows samples captured while the dashboard is open.
+
+V4 is intentionally removed from the five-second diagnostic sweep. The dashboard does not poll the individual sensor pins; the firmware continues publishing them for Android and other clients. The five-second reader may miss records during network delays and displays only a matched V61/V62 pair; a retained server value does not establish freshness.
 
 ### Coherent messages and reset control
 
-V61 and V62 are read independently by the HTTP API. The dashboard caches both halves and changes the two message widgets only when their embedded `(gpsUnix, deviceMs)` keys match. It never intentionally displays a mixed record.
+V61 and V62 are read independently by the HTTP API. The dashboard updates its sensor groups and message widgets only from records whose `(gpsUnix, deviceMs)` keys match; values expire after 18 seconds without an advancing matched pair. The individual sensor-pin definitions and periodic firmware publications remain enabled for Android clients.
+
+Use **Save V61/V62 CSV** beside the Messages card, select a new filename, and then press **Stop CSV capture** when done. The CSV contains timestamps, parsed fields and both original strings. It records successfully polled matching pairs, so network delays can cause samples to be missed. Recording stops when the application closes.
 
 The remote-reset button sends V55 as `0 -> 1 -> 0`. Firmware requires the leading LOW to arm the edge and blocks V55 reset requests during the first 30 seconds after boot. This prevents a retained or replayed HIGH value from causing a reset loop.
 
@@ -393,8 +413,8 @@ The remote-reset button sends V55 as `0 -> 1 -> 0`. Firmware requires the leadin
 #define DISPLAYON        false
 #define WIFI             true
 #define WIFI_SLEEP       false
-#define COsensorThere    false
-#define DUSTsensorThere  false
+#define COsensorThere    true
+#define DUSTsensorThere  true
 #define ENSsensorThere   true
 #define INMPsensorThere  true
 #define BMI160sensorThere true
@@ -415,12 +435,30 @@ Do not enable an absent analogue sensor. Floating ADC inputs must never be inter
 | ATGM336H GPS | RX 13, TX 23, PPS 5 | UART1 + interrupt | enabled |
 | INMP441 | BCLK 25, WS 26, data 33 | I2S | enabled |
 | PPS indicator LED | GPIO 2 | digital output | enabled |
-| MQ-7 sense / heater feedback | GPIO 36 / 39 | ADC1 through divider | disabled |
-| MQ-7 heater PWM | GPIO 4 | LEDC | disabled |
-| GP2Y1010 analogue / LED | GPIO 32 / 18 | ADC1 + digital output | disabled |
-| ML8511 OUT / REF | GPIO 34 / 35 | ADC1 | firmware input path retained |
+| MQ-7 sense / heater feedback | GPIO 36 / 39 | ADC1 through divider | enabled |
+| MQ-7 heater PWM | GPIO 4 | LEDC | enabled |
+| GP2Y1010 analogue / LED | GPIO 32 / 18 | ADC1 + digital output | enabled |
+| ML8511 OUT | GPIO 35 | ADC1, direct; sensor powered from 3.3 V | enabled |
 | Buzzer | GPIO 19 | LEDC | enabled when required |
-| CO status LEDs | GPIO 14, 27, 15 | digital outputs | disabled with MQ-7 |
+| CO status LEDs | GPIO 14, 27, 15 | digital outputs | enabled with MQ-7 |
+
+### Dust pulse diagnostic
+
+Approximately every five seconds, the firmware saves an ADC sample during the normal LED-on pulse and another one millisecond after it turns the LED-control output off. Both readings and the diagnostic device timestamp are appended to V61; the dashboard shows them under Diagnostics & Remote control and the CSV includes them. Their difference can help investigate LED switching without opening the connector. It is not a calibrated dust concentration, and a single pair does not prove that the LED, timing, power or dust sensor is correct. The existing GPIO18 drive polarity and the 10 kΩ / 10 kΩ output divider are unchanged.
+
+### Status and air indicator LEDs
+
+The LEDs use the following priority after sensor initialization: red flashes at 1 Hz when Wi-Fi is disconnected; orange flashes at 2 Hz when Wi-Fi is connected but Blynk is disconnected; orange flashes at 0.5 Hz while an enabled air sensor is unavailable or warming up. Once ready, a steady green, orange, or red LED indicates local level 1, 2, or 3 respectively. Indicators update on the sensor task cycle, so blocking operations can delay them.
+
+The local score is the worst of three bands: ENS160 UBA VOC index 1–2 / 3 / 4–5; calibrated MQ-7 estimated CO at ≤10 / >10–20 / >20 ppm; and GP2Y1010 estimated total dust at <0.10 / 0.10–<0.30 / ≥0.30 mg/m³. The CO and dust cutoffs are project-specific heuristics, not official AQI categories. UV, temperature, humidity, GPS and sound do not enter this score. The ENS160 is intended for indoor VOC assessment, and the dust sensor does not distinguish PM2.5. No CO calibration points have been supplied, so the CO ppm and the combined LED score remain unavailable. This is not an official AQI or a CO safety alarm.
+
+Readiness requires a valid ENS160 output after three minutes from boot, a completed calibrated MQ-7 measurement, and a valid dust reading. The ENS160 may need longer after initial startup, and this elapsed-time check does not read its internal validity flag. A sensor fault or missing input keeps the air score unavailable rather than showing green.
+
+### MQ-7 calibration and relative signal
+
+`CO_initial_ppm = 2.0` is configured in `secrets.h` and is an assumed household reference for the numeric **signal index**, not a measured CO concentration. After the operational three-minute warm-up and the next completed 90-second measurement phase, the firmware records the EMA raw ADC as its baseline. The dimensionless signal index is `CO_initial_ppm * currentRaw / baselineRaw`; the percentage is the relative raw-ADC change. It updates at the end of each low-heat measurement phase and resets on reboot. It can drift with warm-up, humidity, temperature, other gases and heater operation and must not be interpreted as ppm. The dashboard shows **Warming** until the baseline is available.
+
+The sensor may require at least 48 hours of initial conditioning per the MQ-7 datasheet; the three-minute operational timer does not certify conditioning. Calibrated ppm stays unavailable until two known-concentration sensor-side A0 voltages are set in `CO_CAL_LOW_SENSOR_V` and `CO_CAL_HIGH_SENSOR_V`, with the corresponding ppm and actual sensor-circuit supply configured. The two-point interpolation assumes the documented MQ-7 resistance circuit and only reports inside the calibrated range. Establish calibration using an appropriate reference and controlled facility; do not generate CO to test it. The raw ADC, ADC millivolts, reconstructed sensor voltage, PWM duty and calibration status remain visible and are included in V61/V62 and CSV.
 
 All ADC inputs use 12-bit resolution and per-pin 11 dB attenuation. The 5 V analogue inputs require the configured 10 kΩ / 10 kΩ divider (`divider_scale = 2.0`). Never apply 5 V directly to an ESP32 GPIO.
 
@@ -428,7 +466,7 @@ All ADC inputs use 12-bit resolution and per-pin 11 dB attenuation. The 5 V anal
 
 | Path | Current cadence | Notes |
 |---|---:|---|
-| Coherent V61/V62 HTTP record | 1 second | newest complete snapshot; no backlog replay |
+| Coherent V61/V62 HTTP record | 5 seconds after each completed request | newest complete snapshot; no backlog replay |
 | V4 application liveness | 1 second | priority, non-repeating Blynk heartbeat value |
 | Dashboard round robin | 4 seconds per selected pin | spreads V1–V32 load |
 | Diagnostic round robin | 15 seconds per selected pin | spreads V34–V65 load |
@@ -542,12 +580,14 @@ covered.
 ## Related files
 
 - `AirQualityOutdoor_ESP32_Blynk.ino` — current firmware.
-- `aq_dashboard.py` — Windows dashboard v2.13 with strict Blynk + live-data connection health.
+- `aq_dashboard.py` — Windows dashboard v2.20 with strict Blynk + live-data connection health.
+- `coherent_telemetry.py` and `telemetry_capture.py` — dashboard telemetry decoding and CSV capture.
+- `V55Handler.h` and `V66Handler.h` — firmware command handlers.
 - `BLYNK_LIB/` — only the two modified Blynk library files.
 - `ESP32_CORE_PATCH/3.3.12/` — targeted ESP32-only WiFi status patch.
-- `blynk.service` — current Raspberry Pi 5 Java 21 service unit.
-- `simulation/blynk_quiet_recovery_v319214_2hour_sim.py` — current two-hour/100-ms recovery and regression model.
-- `AirQualityOutdoor_ESP32_Blynk.ino.20261011_pre_v3.9.214.bak` — rollback copy immediately before the quiet-recovery update.
+- `blynk.service` — optional local Raspberry Pi service unit; ignored by Git.
+- `simulation/blynk_quiet_recovery_v319214_2hour_sim.py` — optional local two-hour/100-ms recovery model; ignored by Git.
+- `backup/` — local rollback copies; ignored by Git.
 - `README_System_Health_Diagnostics.md` — historical diagnostic detail; where it conflicts with this README or v3.9.229 source, the source and this current README take precedence.
 
 ## Change safety

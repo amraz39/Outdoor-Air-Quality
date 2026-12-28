@@ -17,6 +17,37 @@ struct Core1TelemetryPair;
 #define ESP32_RX_ISOLATION_TEST 0
 #endif
 
+// v3.9.239 REPOSITORY PRIVACY
+//   - Replace internal network addresses in comments with placeholders.
+
+// v3.9.238 CONFIGURABLE CO REFERENCE
+//   - Set CO_initial_ppm in secrets.h for the relative signal index.
+
+// v3.9.237 CO HEATER ENDPOINT CALIBRATION
+//   - Learn low-side A1 endpoints at duty 0 and 255 before CO measurement.
+
+// v3.9.236 INDEPENDENT DUST SAMPLER
+//   - Average three 10 ms-spaced pulses on a separate Core 1 task.
+
+// v3.9.235 DUST LED PULSE DIAGNOSTIC
+//   - Capture paired LED-on/off ADC readings without changing drive polarity.
+
+// v3.9.234 COHERENT SENSOR DASHBOARD
+//   - Extend V61/V62 diagnostics; preserve legacy sensor-pin publishing.
+//   - Use calibrated ADC voltage and two known-point calibration for CO ppm.
+
+// v3.9.233 ANALOG SENSOR DIAGNOSTICS
+//   - Read UV OUT from GPIO35 without a reference pin; add UV/dust diagnostics.
+
+// v3.9.232 PRIORITIZED STATUS AND LOCAL AIR INDICATOR
+//   - Show Wi-Fi, Blynk and sensor readiness before the local three-level score.
+
+// v3.9.231 ENABLE WIRED SENSORS
+//   - Enable MQ-7 and GP2Y1010; ML8511 sampling and CO LEDs already active.
+
+// v3.9.230 GPS DIAGNOSTIC SWITCH
+//   - Configure GPS_DEBUG_PRINTOUT in secrets.h; default remains false.
+
 // v3.9.229 DEFAULT WIFI BANDWIDTH + FIRST-HOLE FAST RESTART
 //   - The paired v3.9.228 capture verifies that the STA was actually using
 //     HT20, yet the same one-way Blynk/TCP sequence hole still occurred. HT20
@@ -659,7 +690,7 @@ struct Core1TelemetryPair;
 //     requires a fresh unresolved streak of at least two HTTP failures.
 //   - V4 remains 1 second, V61/V62 remain an immutable timestamp pair, normal
 //     802.11b/g/n remains enabled, and Core 1 remains free of network calls.
-#define FIRMWARE_VERSION "3.9.229"
+#define FIRMWARE_VERSION "3.9.239"
 
 // v3.9.198 EARLY SESSION-PATH RECOVERY + FIRST-DISCONNECT OWNERSHIP
 //   - The v3.9.197 trace lost RESPONSE 691 while WiFi, heap and both cores were
@@ -1138,7 +1169,7 @@ struct Core1TelemetryPair;
 //   - The v3.9.167 field log produced the first repeatable boundary: the live
 //     Blynk TCP path stopped at sessionAge=306502ms while WiFi remained
 //     WL_CONNECTED. Espressif's bundled lwIP expires dynamic ARP entries at
-//     ARP_MAXAGE=300 seconds. BLYNK_SERVER (YOUR_BLYNK_SERVER_IP) is on this ESP32's
+//     ARP_MAXAGE=300 seconds. BLYNK_SERVER (<Blynk-server-IP>) is on this ESP32's
 //     own subnet, so every TCP segment depends directly on that ARP mapping.
 //   - Refresh the Blynk server's ARP mapping every 60 seconds, safely through
 //     tcpip_try_callback(). etharp_request() therefore executes in lwIP's own
@@ -2017,8 +2048,8 @@ struct Core1TelemetryPair;
 // ─── PIN MAP v2.0 ────────────────────────────────────────────────────────────
 //   GPIO36 VP — CO sense AO (10k+10k divider from board A0) - Suitable for reading analog signals
 //   GPIO39 VN — CO heater feedback A1 (10k+10k divider from board A1) - Suitable for reading analog signals
-//   GPIO34    — UV OUT (ML8511, direct 3.3V)
-//   GPIO35    — UV REF (ML8511, direct 3.3V)
+//   GPIO34    — unused (UV OUT is on GPIO35)
+//   GPIO35    — UV OUT (ML8511, powered from 3.3V)
 //   GPIO32    — Dust AO (GP2Y1010, 10k+10k divider)
 //   GPIO21    — I2C SDA (ENS160+AHT2x)
 //   GPIO22    — I2C SCL (ENS160+AHT2x)
@@ -2646,6 +2677,9 @@ static void blynkPurgeClosedSessionPcbs(const char *source);
 #define BLYNK_RUN_GUARD_MS 900UL
 
 #include "secrets.h"
+#ifndef ANALOG_DEBUG_PRINTOUT
+#define ANALOG_DEBUG_PRINTOUT false
+#endif
 // secrets.h: #define WIFI_SSID / WIFI_PASS / BLYNK_AUTH / BLYNK_SERVER / BLYNK_PORT
 
 // ============================================================================
@@ -2718,7 +2752,6 @@ static void blynkPurgeClosedSessionPcbs(const char *source);
   #define DBG_PRINTF(...) do {} while (0)
 #endif
 
-#define GPS_DEBUG_PRINTOUT false
 
 #include <WiFi.h>
 
@@ -4440,8 +4473,8 @@ static inline void perfI2cTimeout()
 // is mishandling 11n aggregation. The A/B test did not prevent disconnects,
 // so normal 802.11b/g/n operation is restored.
 #define WIFI_TEST_LEGACY_BG 0
-#define COsensorThere   false  // MQ-7 not installed; never infer presence from a floating ADC
-#define DUSTsensorThere false  // GP2Y1010 not installed; keep V18 unavailable
+#define COsensorThere   true   // MQ-7 installed
+#define DUSTsensorThere true   // GP2Y1010 installed
 // [SUPERSEDED v2.4] IMUsensorThere (JY-901 UART) removed. BMI160sensorThere
 // below now gates the ONLY IMU in the system — both inertial nav AND the
 // Roll/Pitch/Yaw/temp feeding V8-V11.
@@ -4666,8 +4699,8 @@ bool inmp441Initialized = false;
 // ML8511 UV is 3.3V ratiometric — direct connection, no divider.
 #define CO_ADC_PIN    36    // VP ADC1_CH0 input-only — MQ-7 A0 (CO sense, via divider)
 #define CO_A1_PIN     39    // VN ADC1_CH3 input-only — MQ-7 A1 (heater feedback, via divider)
-#define UV_OUT_PIN    34    //    ADC1_CH6 input-only — ML8511 OUT (direct 3.3V)
-#define UV_REF_PIN    35    //    ADC1_CH7 input-only — ML8511 REF (direct 3.3V)
+#define UV_OUT_PIN    35    // ADC1_CH7 — ML8511 OUT, directly connected
+// UV sensor powered by 3.3V; GPIO34 is unused, no separate reference input.
 #define DUST_ADC_PIN  32    //    ADC1_CH4 — GP2Y1010 Vo (via 10k+10k divider)
 
 // ─── DIGITAL PINS ────────────────────────────────────────────────────────────
@@ -4957,13 +4990,14 @@ uint8_t bmi160ActiveAddr = BMI160_ADDR;  // v3.9.32: runtime address; auto-detec
 #define V67 67  // server-to-application live diagnostic mirror (ESP32 never writes)
 #define V68 68  // opt-in ESP32 probe: deviceMillis,sequence
 
-// ─── CO CLOSED-LOOP HEATER TARGETS ───────────────────────────────────────────
-// A1 feedback divider scales 5V→2.5V at ADC. We target the ADC-side voltage.
-// Physical heater voltages: heat=5.0V, measure=1.4V
-// At ADC after 10k+10k divider: heat=2.5V, measure=0.7V
-#define CO_HEAT_TARGET_V   2.50f   // ADC target during heating phase (=5V at sensor)
-#define CO_MEAS_TARGET_V   0.70f   // ADC target during measurement phase (=1.4V at sensor)
-#define CO_CLOSED_LOOP_TOL 0.05f   // ±tolerance in V at ADC before adjusting duty
+// CO heater controller: A1 is the switched low-side node, not the voltage
+// across the heater. Endpoints are learned after the 10k/10k divider scale.
+#define CO_MEAS_TARGET_V   1.40f
+#define CO_CLOSED_LOOP_TOL 0.10f
+#define CO_CAL_SETTLE_MS   2000UL
+#define CO_CAL_MIN_SPAN_V  1.60f
+#define CO_A1_RANGE_MARGIN_V 0.30f
+#define CO_A1_RANGE_FAULT_MS 3000UL
 
 // ─── STATUS FLAGS ────────────────────────────────────────────────────────────
 #define STATUS_WIFI_OK   (1<<0)
@@ -4977,20 +5011,41 @@ uint8_t bmi160ActiveAddr = BMI160_ADDR;  // v3.9.32: runtime address; auto-detec
 #define STATUS_CO_NO_SNS (1<<8)
 
 // ─── CO CALIBRATION ──────────────────────────────────────────────────────────
-// sensor_reading_clean_air: raw 12-bit ADC at GPIO36 (after divider) in fresh air
-float reference_resistor_kOhm   = 9.98f;
-float sensor_reading_clean_air  = 600.65f;
-float sensor_reading_100_ppm_CO = -1.0f;
+// Two known-concentration calibration points are required for ppm. Set the
+// A0 voltages on the sensor side of the 10k/10k divider, after conditioning,
+// with a properly controlled calibration setup. Negative voltage means unset.
+// The two concentrations and the A0 sense-circuit supply must be verified for
+// the particular board. No extrapolation beyond the two points is performed.
+// Context only: assumed household reference, not measured ppm.
+// CO_initial_ppm is configured in secrets.h.
+// Operational warm-up; initial sensor conditioning can take much longer.
+const unsigned long CO_TREND_WARMUP_MS = 180000UL;
+const float CO_SENSOR_SUPPLY_V = 5.0f;
+const float CO_CAL_LOW_PPM = 100.0f;
+const float CO_CAL_LOW_SENSOR_V = -1.0f;
+const float CO_CAL_HIGH_PPM = 1000.0f;
+const float CO_CAL_HIGH_SENSOR_V = -1.0f;
 
 // ─── SHARED DATA STRUCT ──────────────────────────────────────────────────────
 struct SensorData {
-  float    co_ppm, co_raw, co_heater_v; // heater_v = actual A1 voltage (×divider_scale)
+  float    co_ppm, co_raw, co_heater_v; // heater_v = endpoint-based estimate across heater
   byte     co_phase;
   bool     co_fault, co_no_sensor;
   float    tvoc_ppb, eco2_ppm, aqi;     // ENS160
   float    uvi;
   float    sound_db;                    // INMP441 dB SPL estimate
   float    dust_mg;
+  int      uv_raw_adc, dust_raw_adc;
+  int      dust_pulse_on_adc, dust_pulse_off_adc;
+  uint32_t dust_pulse_ms;
+  uint32_t uv_mv;
+  float    dust_sensor_v;
+  int      co_sense_mv, co_pwm_duty;
+  float    co_sensor_v;
+  float    co_a1_node_v, co_a1_off_v, co_a1_on_v;
+  bool     co_cal_configured;
+  float    co_trend_pct, co_baseline_raw, co_reference_ppm, co_relative_index;
+  int      co_trend_state; // 0 warming/waiting, 1 ready, 2 invalid
   float    temp, hum;                   // AHT2x
   bool     ens_fault;
   float    angle[3], imu_temp;
@@ -5020,15 +5075,13 @@ QueueHandle_t     sensorSnapshotQueue = NULL;
 
 // V61 and V62 are two protocol messages but one database record. Their final
 // CSV strings are sealed together on Core 1 so the record key cannot change
-// between formatting the two halves. 256 matches BLYNK_TX_VALUE_LEN below;
-// keeping the literal here avoids making the shared-data section depend on the
-// later TX scheduler declarations.
+// between formatting the two halves. V62 has extra space for A1 endpoints.
 struct Core1TelemetryPair {
   uint32_t sequence;
   uint32_t deviceMs;
   long gpsUnix;
   char v61[256];
-  char v62[256];
+  char v62[320];
 };
 
 struct Core0ConnectionSnapshot {
@@ -5263,18 +5316,22 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
   if (connection.wifiConnected) flags |= STATUS_WIFI_OK;
   else                          flags &= ~STATUS_WIFI_OK;
 
-  snprintf(pair.v61, sizeof(pair.v61),
-           "%ld,%lu,%.7f,%.7f,%.1f,%.2f,%d,%.2f,%.1f,%.2f,%u,%d,%d,%.1f,%.0f,%.1f,%.2f,%.1f,%.3f",
+  const int v61Length = snprintf(pair.v61, sizeof(pair.v61),
+           "%ld,%lu,%.7f,%.7f,%.1f,%.2f,%d,%.2f,%.1f,%.2f,%u,%d,%d,%.1f,%.0f,%.1f,%.2f,%.1f,%.3f,%d,%lu,%d,%.3f,%d,%d,%lu",
            pair.gpsUnix, (unsigned long)pair.deviceMs,
            snapshot.lat, snapshot.lng,
            snapshot.sats, snapshot.hdop, snapshot.gps_fix ? 1 : 0,
            snapshot.co_ppm, snapshot.co_raw, snapshot.co_heater_v, snapshot.co_phase,
            snapshot.co_fault ? 1 : 0, snapshot.co_no_sensor ? 1 : 0,
            snapshot.tvoc_ppb, snapshot.eco2_ppm, snapshot.aqi, snapshot.uvi,
-           snapshot.sound_db, snapshot.dust_mg);
+           snapshot.sound_db, snapshot.dust_mg,
+           snapshot.uv_raw_adc, (unsigned long)snapshot.uv_mv,
+           snapshot.dust_raw_adc, snapshot.dust_sensor_v,
+           snapshot.dust_pulse_on_adc, snapshot.dust_pulse_off_adc,
+           (unsigned long)snapshot.dust_pulse_ms);
 
-  snprintf(pair.v62, sizeof(pair.v62),
-           "%ld,%lu,%.2f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.7f,%.7f,%.1f,%.2f,%.1f,%lu,%ld,%u",
+  const int v62Length = snprintf(pair.v62, sizeof(pair.v62),
+           "%ld,%lu,%.2f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.7f,%.7f,%.1f,%.2f,%.1f,%lu,%ld,%u,%d,%.3f,%d,%d,%.2f,%.1f,%.7f,%d,%.3f,%.3f,%.3f,%.3f",
            pair.gpsUnix, (unsigned long)pair.deviceMs,
            snapshot.temp, snapshot.hum, snapshot.ens_fault ? 1 : 0,
            snapshot.angle[0], snapshot.angle[1], snapshot.angle[2], snapshot.imu_temp,
@@ -5282,8 +5339,18 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
            snapshot.inav_lat, snapshot.inav_lng, snapshot.inav_alt,
            snapshot.inav_speed_mps, snapshot.inav_heading_deg,
            (unsigned long)flags, (long)connection.rssi,
-           (unsigned)connection.wifiQuality);
+           (unsigned)connection.wifiQuality, snapshot.co_sense_mv,
+           snapshot.co_sensor_v, snapshot.co_pwm_duty,
+           snapshot.co_cal_configured ? 1 : 0, snapshot.co_trend_pct,
+           snapshot.co_baseline_raw, snapshot.co_reference_ppm, snapshot.co_trend_state,
+           snapshot.co_relative_index, snapshot.co_a1_node_v,
+           snapshot.co_a1_off_v, snapshot.co_a1_on_v);
 
+  if (v61Length < 0 || (size_t)v61Length >= sizeof(pair.v61) ||
+      v62Length < 0 || (size_t)v62Length >= sizeof(pair.v62)) {
+    sensorLogPrintf("[TELEMETRY] Coherent payload exceeded its buffer; sample dropped\n");
+    return;
+  }
   xQueueOverwrite(telemetryPairQueue, &pair);
 }
 
@@ -5309,9 +5376,9 @@ struct TelemetryNetworkContext {
   uint32_t requestsOnSocket = 0;
   uint16_t activeLocalPort = 0;
   Core1TelemetryPair inFlight = {};
-  char body[520] = {};
+  char body[640] = {};
   size_t bodyLength = 0;
-  char request[896] = {};
+  char request[1024] = {};
   size_t requestLength = 0;
   size_t requestSent = 0;
   char response[768] = {};
@@ -5729,15 +5796,30 @@ static void telemetryNetworkService()
 }
 
 // --- CO STATE ---------------------------------------------------------------
-byte          co_phase          = 0;    // 0=measure, 1=heat
+byte          co_phase          = 0;    // 0=measure, 1=heat, 2=calibrating, 3=fault
 unsigned long co_phase_start    = 0;
 float         sens_val          = 0;   // EMA of CO_ADC_PIN
 float         sens_val_last     = 0;
-float         last_CO_ppm       = 0;
+bool          coIndicatorValid  = false; // true only after a successful CO measurement cycle
+float         last_CO_ppm       = SENSOR_UNAVAILABLE;
 volatile float lastCoHeaterV    = 0.0f;
 byte          co_duty           = 255; // closed-loop duty output
-float         sensor_base_resistance_kOhm;
-float         sensor_100ppm_CO_resistance_kOhm;
+bool          coSenseSampleValid = false;
+int           coSenseMv = -1;
+float         coSensorVolts = SENSOR_UNAVAILABLE;
+unsigned long coSensorStartedAtMs = 0;
+float         coTrendBaselineRaw = SENSOR_UNAVAILABLE;
+float         coTrendPercent = SENSOR_UNAVAILABLE;
+float         coRelativeIndex = SENSOR_UNAVAILABLE;
+int           coTrendState = 0;
+// Endpoints are RAM-only and recalibrated each boot. They are estimates of
+// the observed A1 node, not independent measurements across heater terminals.
+byte          coHeaterCalState = 0; // 0=off settling, 1=on settling, 2=ready, 3=failed
+float         coA1NodeV = SENSOR_UNAVAILABLE;
+float         coA1OffV = SENSOR_UNAVAILABLE;
+float         coA1OnV = SENSOR_UNAVAILABLE;
+unsigned long coHeaterCalStartedMs = 0;
+unsigned long coA1OutsideSinceMs = 0;
 
 // ─── IMU — BMI160 fusion state (v2.4, replaces JY-901) ──────────────────────
 // angle[3] = Roll, Pitch, Yaw (deg). Roll/Pitch use the complementary
@@ -6631,6 +6713,10 @@ static uint32_t blynkWeakLinkEntries = 0;
 // dashboard V-pin is refreshed per second in round-robin order.  This keeps
 // every V1-V32 dashboard channel alive while keeping the socket workload smooth.
 #define BLYNK_DASHBOARD_ROUNDROBIN_MS 4000UL
+// Keep virtual-pin definitions; set true for clients that need individual sensor pins.
+#ifndef PUBLISH_LEGACY_SENSOR_PINS
+#define PUBLISH_LEGACY_SENSOR_PINS true
+#endif
 // Diagnostics are also spread out instead of publishing V34-V65 as one burst.
 #define BLYNK_DIAG_ROUNDROBIN_MS      15000UL
 #define BLYNK_COHERENT_RECORD_MS      1000UL
@@ -8250,9 +8336,25 @@ void setHeatDuty(byte duty)
   ledcWriteSafe(CO_PWM_PIN, duty);
 }
 
+void startHeaterCalibration()
+{
+  coHeaterCalState = 0;
+  coA1OffV = coA1OnV = coA1NodeV = SENSOR_UNAVAILABLE;
+  co_phase = 2;
+  coHeaterCalStartedMs = millis();
+  coA1OutsideSinceMs = 0;
+  setHeatDuty(0);
+  engMsg("CO: learning A1 transistor-off endpoint");
+}
+
 void startMeasurementPhase()
 {
   co_phase = 0; co_phase_start = millis();
+  coA1NodeV = lastCoHeaterV = SENSOR_UNAVAILABLE;
+  if (dataMutexTake(5) == pdTRUE) {
+    sd.co_phase = co_phase; sd.co_heater_v = SENSOR_UNAVAILABLE;
+    xSemaphoreGive(dataMutex);
+  }
   // Start at initial duty guess for 1.4V; closed loop in tickCO() will refine
   setHeatDuty(64);  // ~25% duty ≈ reasonable starting point for 1.4V target
   engMsg("CO: measure phase — closed-loop targeting 1.4V heater");
@@ -8261,6 +8363,11 @@ void startMeasurementPhase()
 void startHeatingPhase()
 {
   co_phase = 1; co_phase_start = millis();
+  coA1NodeV = lastCoHeaterV = SENSOR_UNAVAILABLE;
+  if (dataMutexTake(5) == pdTRUE) {
+    sd.co_phase = co_phase; sd.co_heater_v = SENSOR_UNAVAILABLE;
+    xSemaphoreGive(dataMutex);
+  }
   setHeatDuty(255);  // Full duty = full 5V heater
   engMsg("CO: heat phase (duty=255 → 5V heater)");
 }
@@ -8274,46 +8381,115 @@ bool coSensorPresent()
   return ((sum / 20) > 50);
 }
 
-float raw_to_CO_ppm(float adc_ema)
+// Two-point interpolation in log concentration vs log sensor resistance.
+// Inputs are sensor-side voltages, not raw ADC counts. The common load
+// resistance cancels in the ratio. Invalid or uncalibrated data stays N/A.
+static bool coCalibrationConfigured()
 {
-  if (adc_ema < 1.0f) return SENSOR_UNAVAILABLE;
-  float adc_eq   = constrain(adc_ema * divider_scale, 1.0f, 4095.0f);
-  float clean_eq = constrain(sensor_reading_clean_air * divider_scale, 1.0f, 4095.0f);
-  sensor_base_resistance_kOhm =
-    reference_resistor_kOhm * 4095.0f / clean_eq - reference_resistor_kOhm;
-  if (sensor_reading_100_ppm_CO > 0.0f) {
-    float c = constrain(sensor_reading_100_ppm_CO * divider_scale, 1.0f, 4095.0f);
-    sensor_100ppm_CO_resistance_kOhm =
-      reference_resistor_kOhm * 4095.0f / c - reference_resistor_kOhm;
-  } else {
-    sensor_100ppm_CO_resistance_kOhm = sensor_base_resistance_kOhm * 0.5f;
-  }
-  if (sensor_base_resistance_kOhm <= 0.0f || sensor_100ppm_CO_resistance_kOhm <= 0.0f)
+  return isfinite(CO_SENSOR_SUPPLY_V) && CO_SENSOR_SUPPLY_V > 0 &&
+         isfinite(CO_CAL_LOW_PPM) && isfinite(CO_CAL_HIGH_PPM) &&
+         CO_CAL_LOW_PPM > 0 && CO_CAL_HIGH_PPM > CO_CAL_LOW_PPM &&
+         isfinite(CO_CAL_LOW_SENSOR_V) && isfinite(CO_CAL_HIGH_SENSOR_V) &&
+         CO_CAL_LOW_SENSOR_V > 0 && CO_CAL_HIGH_SENSOR_V > CO_CAL_LOW_SENSOR_V &&
+         CO_CAL_HIGH_SENSOR_V < CO_SENSOR_SUPPLY_V;
+}
+
+static float coSensorVoltageToPpm(float sensorV)
+{
+  if (!coCalibrationConfigured() || !isfinite(sensorV) ||
+      sensorV < CO_CAL_LOW_SENSOR_V || sensorV > CO_CAL_HIGH_SENSOR_V)
     return SENSOR_UNAVAILABLE;
-  float sensor_R = reference_resistor_kOhm * 4095.0f / adc_eq - reference_resistor_kOhm;
-  if (sensor_R <= 0.0f) return 0.0f;
-  float ppm = 100.0f * (expf(sensor_100ppm_CO_resistance_kOhm / sensor_R) - 1.648f);
-  return (ppm < 0.0f) ? 0.0f : ppm;
+  const float r1 = CO_SENSOR_SUPPLY_V / CO_CAL_LOW_SENSOR_V - 1.0f;
+  const float r2 = CO_SENSOR_SUPPLY_V / CO_CAL_HIGH_SENSOR_V - 1.0f;
+  const float r = CO_SENSOR_SUPPLY_V / sensorV - 1.0f;
+  if (r <= 0 || r1 <= 0 || r2 <= 0 || fabsf(logf(r2 / r1)) < 0.0001f)
+    return SENSOR_UNAVAILABLE;
+  const float exponent = logf(CO_CAL_HIGH_PPM / CO_CAL_LOW_PPM) / logf(r2 / r1);
+  const float ppm = CO_CAL_LOW_PPM * powf(r / r1, exponent);
+  return isfinite(ppm) && ppm >= 0 ? ppm : SENSOR_UNAVAILABLE;
 }
 
 void tickCO()
 {
   unsigned long elapsed = millis() - co_phase_start;
 
-  // Read A1 heater feedback (via divider, so multiply by scale to get actual V)
-  float a1_adc_v = adcToVolts(averageAnalogRead(CO_A1_PIN));  // voltage at ADC pin
-  float heater_v = a1_adc_v * divider_scale;                  // actual heater voltage
+  // GPIO39 is the low-side A1 node. Read calibrated ADC millivolts and
+  // reverse the 10k/10k divider before using the learned endpoints.
+  uint32_t a1MvTotal = 0;
+  for (int i = 0; i < 9; ++i) {
+    a1MvTotal += analogReadMilliVolts(CO_A1_PIN);
+    delayMicroseconds(100);
+  }
+  coA1NodeV = (a1MvTotal / 9.0f / 1000.0f) * divider_scale;
+  if (coHeaterCalState == 0) {
+    if (millis() - coHeaterCalStartedMs >= CO_CAL_SETTLE_MS) {
+      coA1OffV = coA1NodeV;
+      coHeaterCalState = 1;
+      coHeaterCalStartedMs = millis();
+      startHeatingPhase(); // First heating phase; no CO measurement yet.
+      engMsgf("CO: A1 off endpoint %.2fV; learning full-on endpoint", coA1OffV);
+    }
+  } else if (coHeaterCalState == 1 && millis() - coHeaterCalStartedMs >= CO_CAL_SETTLE_MS) {
+    coA1OnV = coA1NodeV;
+    const float span = coA1OffV - coA1OnV;
+    if (!isfinite(coA1OffV) || !isfinite(coA1OnV) ||
+        coA1OffV > 6.5f || coA1OnV < 0 || span < CO_CAL_MIN_SPAN_V) {
+      coHeaterCalState = 3;
+      co_phase = 3;
+      setHeatDuty(0);
+      coIndicatorValid = false;
+      last_CO_ppm = SENSOR_UNAVAILABLE;
+      engMsgf("CO heater calibration FAILED: A1 off=%.2fV on=%.2fV", coA1OffV, coA1OnV);
+      if (dataMutexTake(5) == pdTRUE) {
+        sd.co_fault = true; sd.status_flags |= STATUS_CO_FAULT;
+        xSemaphoreGive(dataMutex);
+      }
+    } else {
+      coHeaterCalState = 2;
+      engMsgf("CO heater calibrated: A1 off=%.2fV on=%.2fV span=%.2fV", coA1OffV, coA1OnV, span);
+    }
+  }
+  // Allow for sensor and supply variation, but do not silently clamp a
+  // sustained A1 reading outside the range learned during calibration.
+  if (coHeaterCalState == 2) {
+    const bool outside = !isfinite(coA1NodeV) ||
+        coA1NodeV < coA1OnV - CO_A1_RANGE_MARGIN_V ||
+        coA1NodeV > coA1OffV + CO_A1_RANGE_MARGIN_V;
+    if (!outside) coA1OutsideSinceMs = 0;
+    else if (coA1OutsideSinceMs == 0) coA1OutsideSinceMs = millis();
+    else if (millis() - coA1OutsideSinceMs >= CO_A1_RANGE_FAULT_MS) {
+      coHeaterCalState = 3;
+      co_phase = 3;
+      setHeatDuty(0);
+      coIndicatorValid = false;
+      last_CO_ppm = SENSOR_UNAVAILABLE;
+      engMsgf("CO A1 RANGE FAULT: node=%.2fV off=%.2fV on=%.2fV", coA1NodeV, coA1OffV, coA1OnV);
+      if (dataMutexTake(5) == pdTRUE) {
+        sd.co_fault = true; sd.status_flags |= STATUS_CO_FAULT;
+        sd.co_ppm = SENSOR_UNAVAILABLE;
+        xSemaphoreGive(dataMutex);
+      }
+    }
+  }
+  float heater_v = SENSOR_UNAVAILABLE;
+  if (coHeaterCalState == 2) {
+    // Approximate heater voltage from the off endpoint minus the current A1.
+    heater_v = constrain(coA1OffV - coA1NodeV, 0.0f, coA1OffV - coA1OnV);
+    if (co_phase == 0) {
+      const float error = CO_MEAS_TARGET_V - heater_v;
+      if (fabsf(error) > CO_CLOSED_LOOP_TOL) {
+        const int nextDuty = constrain((int)co_duty + (error > 0 ? 1 : -1), 0, 255);
+        setHeatDuty((byte)nextDuty);
+      }
+    }
+  }
   lastCoHeaterV = heater_v;
-
-  // Closed-loop duty adjustment toward target
-  // Target is in ADC-pin volts (after divider).
-  // Simple proportional: ±1 duty step per tick when outside tolerance band.
-  float target = (co_phase == 1) ? CO_HEAT_TARGET_V : CO_MEAS_TARGET_V;
-  float error  = target - a1_adc_v;
-  if (fabsf(error) > CO_CLOSED_LOOP_TOL) {
-    int new_duty = (int)co_duty + (error > 0 ? 1 : -1);
-    new_duty = constrain(new_duty, 0, 255);
-    setHeatDuty((byte)new_duty);
+  if (coHeaterCalState != 2) {
+    if (dataMutexTake(5) == pdTRUE) {
+      sd.co_phase = co_phase; sd.co_heater_v = SENSOR_UNAVAILABLE;
+      xSemaphoreGive(dataMutex);
+    }
+    return;
   }
 
   // Watchdog — phase stuck beyond CO_PHASE_MAX_MS
@@ -8338,17 +8514,33 @@ void tickCO()
     return;
   }
   if (co_phase == 0 && elapsed > 90000UL) {
-    float ppm = raw_to_CO_ppm(sens_val);
-    if (ppm >= 0.0f) last_CO_ppm = ppm;
+    const bool coWarming = millis() - coSensorStartedAtMs < CO_TREND_WARMUP_MS;
+    if (!coWarming && coSenseSampleValid) {
+      if (coTrendBaselineRaw <= 0) coTrendBaselineRaw = sens_val;
+      coTrendPercent = 100.0f * (sens_val - coTrendBaselineRaw) / coTrendBaselineRaw;
+      // A raw-signal proxy anchored numerically at CO_initial_ppm. This is
+      // dimensionless: without gas calibration it is not CO concentration.
+      coRelativeIndex = CO_initial_ppm * sens_val / coTrendBaselineRaw;
+      coTrendState = isfinite(coTrendPercent) && isfinite(coRelativeIndex) ? 1 : 2;
+      if (coTrendState != 1) { coTrendPercent = SENSOR_UNAVAILABLE; coRelativeIndex = SENSOR_UNAVAILABLE; }
+    } else if (!coWarming) {
+      coTrendState = 2;
+      coTrendPercent = coRelativeIndex = SENSOR_UNAVAILABLE;
+    }
+    float ppm = (!coWarming && coSenseSampleValid)
+              ? coSensorVoltageToPpm(coSensorVolts) : SENSOR_UNAVAILABLE;
+    coIndicatorValid = isfinite(ppm) && ppm >= 0.0f;
+    last_CO_ppm = coIndicatorValid ? ppm : SENSOR_UNAVAILABLE;
     sens_val_last = sens_val;
     engMsgf("CO: cycle done ppm=%.1f raw=%.0f heater=%.2fV duty=%d",
             last_CO_ppm, sens_val, heater_v, co_duty);
     if (dataMutexTake(5) == pdTRUE) {
       sd.co_ppm = last_CO_ppm; sd.co_raw = sens_val; sd.co_phase = co_phase;
       sd.co_heater_v = heater_v;
-      sd.co_fault = (ppm == SENSOR_UNAVAILABLE);
-      if (ppm == SENSOR_UNAVAILABLE) sd.status_flags |= STATUS_CO_FAULT;
-      else                           sd.status_flags &= ~STATUS_CO_FAULT;
+      // Missing calibration is unavailable data, not proof of hardware failure.
+      sd.co_fault = !coSenseSampleValid;
+      if (sd.co_fault) sd.status_flags |= STATUS_CO_FAULT;
+      else             sd.status_flags &= ~STATUS_CO_FAULT;
       xSemaphoreGive(dataMutex);
     }
     startHeatingPhase();
@@ -8356,10 +8548,18 @@ void tickCO()
   }
 
   // Continuous CO sense ADC read + exponential moving average (α=0.3)
-  float v = (float)analogRead(CO_ADC_PIN);
-  float maxADC = 4095.0f * divider_ratio;
-  if (v >= 10.0f && v <= maxADC * 1.05f)
-    sens_val = 0.7f * sens_val + 0.3f * v;
+  int raw = analogRead(CO_ADC_PIN);
+  int mv = (int)analogReadMilliVolts(CO_ADC_PIN);
+  float sensorV = (mv / 1000.0f) * divider_scale;
+  bool sampleValid = raw > 2 && raw < 4093 && mv > 0 &&
+                     isfinite(sensorV) && sensorV > 0 && sensorV < CO_SENSOR_SUPPLY_V;
+  if (sampleValid) {
+    if (!coSenseSampleValid) { sens_val = (float)raw; coSensorVolts = sensorV; }
+    else { sens_val = 0.7f * sens_val + 0.3f * raw;
+           coSensorVolts = 0.7f * coSensorVolts + 0.3f * sensorV; }
+    coSenseMv = mv;
+  } else { coSenseMv = -1; coSensorVolts = SENSOR_UNAVAILABLE; }
+  coSenseSampleValid = sampleValid;
 
   // Update shared struct — brief mutex hold
   if (dataMutexTake(5) == pdTRUE) {
@@ -8370,7 +8570,7 @@ void tickCO()
 
   if (DEBUGON)
     DBG_PRINTF("CO phase=%d t=%lus ema=%.0f ppm=%.1f a1_v=%.3f heater_v=%.3f duty=%d\n",
-                  co_phase, elapsed/1000, sens_val, last_CO_ppm, a1_adc_v, heater_v, co_duty);
+                  co_phase, elapsed/1000, sens_val, last_CO_ppm, coA1NodeV / divider_scale, heater_v, co_duty);
 }
 
 // ============================================================================
@@ -9193,7 +9393,7 @@ static void sensorHardwareInit()
     pinMode(CO_A1_PIN, INPUT);
   }
   pinMode(UV_OUT_PIN, INPUT);
-  pinMode(UV_REF_PIN, INPUT);
+
   if (DUSTsensorThere) pinMode(DUST_ADC_PIN, INPUT);
 
   buzzerLEDCReady = ledcAttachChannelSafe(buzzPin, 5000, 8, LEDC_CHANNEL_BUZZER);
@@ -9210,7 +9410,7 @@ static void sensorHardwareInit()
     analogSetPinAttenuation(CO_A1_PIN, ADC_11db);
   }
   analogSetPinAttenuation(UV_OUT_PIN, ADC_11db);
-  analogSetPinAttenuation(UV_REF_PIN, ADC_11db);
+
   if (DUSTsensorThere) analogSetPinAttenuation(DUST_ADC_PIN, ADC_11db);
   sensorLogPrintf("[INIT] ADC configured on sensor core (12-bit, per-pin 11dB)\n");
   sensorLogPrintf("[INIT] Optional analog sensors: MQ-7=%s GP2Y1010=%s\n",
@@ -9255,7 +9455,8 @@ static void sensorHardwareInit()
   esp_task_wdt_reset();
 
   if (COsensorThere) {
-    sens_val = sensor_reading_clean_air;
+    coSensorStartedAtMs = millis();
+    sens_val = 0; coSenseSampleValid = false;
     if (!coSensorPresent()) {
       sensorLogPrintf("[WARN] CO sensor not detected (GPIO36 floating)\n");
       engMsg("CO: sensor absent - check A0 wiring and divider");
@@ -9266,7 +9467,7 @@ static void sensorHardwareInit()
     } else {
       engMsg("CO: sensor detected - starting closed-loop heater control");
     }
-    startMeasurementPhase();
+    startHeaterCalibration();
   } else {
     sensorLogPrintf("[INIT] CO: NOT INSTALLED; PWM and ADC sampling disabled\n");
     if (dataMutexTake(20) == pdTRUE) {
@@ -9288,6 +9489,55 @@ static inline void sensorStageRecord(const char* name, uint32_t elapsedMs, uint3
     ++sensorStageWarnCount;
     DBG_PRINTF("[SENSOR STAGE] %s=%lums (aggregate cycle may starve Core-0 service)\n",
                name, (unsigned long)elapsedMs);
+  }
+}
+
+// Dust sampling runs independently of the other sensor cycle. The ADC is
+// shared hardware; the driver arbitrates concurrent conversions. Scheduling
+// and ADC contention can make pulse/sample timing longer than the targets.
+struct DustSampleSnapshot {
+  int averageAdc;
+  int onAdc;
+  int offAdc;
+  uint32_t pairMs;
+};
+static portMUX_TYPE dustSampleMux = portMUX_INITIALIZER_UNLOCKED;
+static DustSampleSnapshot dustSampleSnapshot = {-1, -1, -1, 0};
+
+static void dustSamplingTask(void* pvParam)
+{
+  (void)pvParam;
+  while (!setupDone || !sensorHardwareReady) vTaskDelay(pdMS_TO_TICKS(10));
+  int onDiagnostic = -1, offDiagnostic = -1;
+  uint32_t pairMs = 0;
+  for (;;) {
+    const bool capturePair = pairMs == 0 || millis() - pairMs >= 5000UL;
+    int sum = 0;
+    for (int sample = 0; sample < 3; ++sample) {
+      digitalWrite(dustLED, LOW);
+      const uint32_t startUs = micros();
+      delayMicroseconds(280);
+      const int onAdc = analogRead(DUST_ADC_PIN);
+      const uint32_t onUs = (uint32_t)(micros() - startUs);
+      if (onUs < 320U) delayMicroseconds(320U - onUs);
+      digitalWrite(dustLED, HIGH);
+      sum += onAdc;
+      if (capturePair && sample == 0) {
+        delayMicroseconds(1000);
+        onDiagnostic = onAdc;
+        offDiagnostic = analogRead(DUST_ADC_PIN);
+        pairMs = millis();
+      }
+      if (sample < 2) {
+        // Yield until at least 10 ms after the preceding pulse started.
+        while ((uint32_t)(micros() - startUs) < 10000U) vTaskDelay(1);
+      }
+    }
+    const DustSampleSnapshot next = {(sum + 1) / 3, onDiagnostic, offDiagnostic, pairMs};
+    portENTER_CRITICAL(&dustSampleMux);
+    dustSampleSnapshot = next;
+    portEXIT_CRITICAL(&dustSampleMux);
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
 
@@ -9368,27 +9618,32 @@ void sensorTask(void* pvParam)
     // PPS lock state is deliberately NOT used here: every physical PPS event
     // produces one LED pulse, while loss of PPS naturally leaves the LED OFF.
 
-    // ── UV (ML8511 3.3V ratiometric, direct — no divider) ───────────────────
+    // ── UV (ML8511 output directly connected to GPIO35) ───────────────────
     int uvRaw = averageAnalogRead(UV_OUT_PIN);
-    int uvRef = averageAnalogRead(UV_REF_PIN);
+    // GPIO35 is the sensor output. Use calibrated ADC millivolts; GPIO34 is
+    // unconnected and must not be used as a voltage reference.
+    uint32_t uvMillivolts = analogReadMilliVolts(UV_OUT_PIN);
+    float uvOutV = uvMillivolts / 1000.0f;
+    bool uvInvalid = uvRaw <= 2 || uvRaw >= 4093 || uvMillivolts == 0;
     float uvi = SENSOR_UNAVAILABLE;
-    if (uvRef > 50) {
-      float outV = (3.3f / (float)uvRef) * (float)uvRaw;
-      uvi = constrain(12.49f*(outV+0.03f)-12.49f+0.3f, 0.0f, 20.0f);
+    if (!uvInvalid) {
+      uvi = constrain(12.49f*(uvOutV+0.03f)-12.49f+0.3f, 0.0f, 20.0f);
     }
 
     // ── Dust (GP2Y1010 5V, 10k+10k divider) ─────────────────────────────────
     // GPIO18 drives IR LED at 3.3V — safe direct connect to sensor ILED pin.
     // Never sample an unconnected ADC: a floating ESP32 input can look like a
     // valid changing signal and cannot establish that hardware is present.
-    int voMeas = -1;
+    DustSampleSnapshot dustSnapshot;
+    portENTER_CRITICAL(&dustSampleMux);
+    dustSnapshot = dustSampleSnapshot;
+    portEXIT_CRITICAL(&dustSampleMux);
+    const int voMeas = DUSTsensorThere ? dustSnapshot.averageAdc : -1;
+    const int dustPulseOnAdc = dustSnapshot.onAdc;
+    const int dustPulseOffAdc = dustSnapshot.offAdc;
+    const uint32_t dustPulseMs = dustSnapshot.pairMs;
     float dustDens = SENSOR_UNAVAILABLE;
-    if (DUSTsensorThere) {
-      digitalWrite(dustLED, LOW);
-      delayMicroseconds(280);
-      voMeas = analogRead(DUST_ADC_PIN);
-      delayMicroseconds(40);
-      digitalWrite(dustLED, HIGH);
+    if (DUSTsensorThere && voMeas >= 0) {
       dustDens = max(0.0f, 0.17f * adcToSensorVoltage(voMeas) - 0.1f);
     }
 
@@ -9408,7 +9663,7 @@ void sensorTask(void* pvParam)
       sensorHealthMsg("INMP441", "no I2S samples", lastInmpHealthMsg);
     }
 
-    bool uvInvalid = (uvRef <= 50);
+    // Persistent disconnected/rail readings are reported as unavailable.
     if (uvInvalid) {
       if (uvFaultCount < SENSOR_HEALTH_FAIL_LIMIT) uvFaultCount++;
     } else {
@@ -9418,10 +9673,10 @@ void sensorTask(void* pvParam)
     }
     if (uvFaultCount >= SENSOR_HEALTH_FAIL_LIMIT) {
       uvFaultReported = true;
-      sensorHealthMsg("UV", "invalid reference signal", lastUvHealthMsg);
+      sensorHealthMsg("UV", "invalid output signal", lastUvHealthMsg);
     }
 
-    if (DUSTsensorThere) {
+    if (DUSTsensorThere && voMeas >= 0) {
       bool dustRailFault = (voMeas <= 2 || voMeas >= 4093);
       if (dustRailFault) {
         if (dustFaultCount < SENSOR_HEALTH_FAIL_LIMIT) dustFaultCount++;
@@ -9434,6 +9689,21 @@ void sensorTask(void* pvParam)
         dustFaultReported = true;
         sensorHealthMsg("Dust", "ADC input at rail", lastDustHealthMsg);
         dustDens = SENSOR_UNAVAILABLE;
+      }
+    }
+
+    // Diagnostic output uses the samples already taken; it does not disturb
+    // the dust sensor's timed LED pulse or take extra ADC readings.
+    if (ANALOG_DEBUG_PRINTOUT) {
+      static unsigned long lastAnalogDiagMs = 0;
+      if (millis() - lastAnalogDiagMs >= 5000UL) {
+        lastAnalogDiagMs = millis();
+        sensorLogPrintf("[UV DIAG] out_gpio=35 out_adc=%d out_mv=%lu result=%.2f fault=%d\n",
+                        uvRaw, (unsigned long)uvMillivolts, uvi, uvFaultReported ? 1 : 0);
+        sensorLogPrintf("[DUST DIAG] enabled=%d adc=%d sensor_v_est=%.3f result=%.4f rail_fault=%d\n",
+                        DUSTsensorThere ? 1 : 0, voMeas,
+                        voMeas >= 0 ? adcToSensorVoltage(voMeas) : SENSOR_UNAVAILABLE,
+                        dustDens, dustFaultReported ? 1 : 0);
       }
     }
 
@@ -9553,9 +9823,41 @@ void sensorTask(void* pvParam)
 
     // ── LED control ──────────────────────────────────────────────────────────
     float cppm = COsensorThere ? last_CO_ppm : SENSOR_UNAVAILABLE;
-    digitalWrite(ledPin11, (COsensorThere && cppm>=0 && cppm<=10) ? HIGH : LOW);
-    digitalWrite(ledPin12, (COsensorThere && cppm>10 && cppm<=20) ? HIGH : LOW);
-    digitalWrite(ledPin13, (COsensorThere && cppm>20)             ? HIGH : LOW);
+    // Priority: Wi-Fi, Blynk, sensor readiness, then a local three-level score.
+    // The score is the worst of the ENS160 VOC category, CO and dust bands.
+    // Dust and CO cutoffs are project-specific indicators, not official AQI.
+    bool coStatusOk = false;
+    if (dataMutexTake(5) == pdTRUE) {
+      coStatusOk = !sd.co_fault && !sd.co_no_sensor;
+      xSemaphoreGive(dataMutex);
+    }
+    const bool ready = ENSsensorThere && ensOK && isfinite(aqi) && aqi >= 1 && aqi <= 5 &&
+                       millis() >= 180000UL && COsensorThere && coStatusOk &&
+                       coIndicatorValid && isfinite(cppm) && cppm >= 0 &&
+                       DUSTsensorThere && isfinite(dustDens) && dustDens >= 0;
+    int qualityLevel = 0; // 0 unavailable; 1 green, 2 orange, 3 red
+    if (ready) {
+      const int vocLevel = aqi <= 2 ? 1 : (aqi <= 3 ? 2 : 3);
+      const int coLevel = cppm <= 10 ? 1 : (cppm <= 20 ? 2 : 3);
+      const int dustLevel = dustDens < 0.10f ? 1 : (dustDens < 0.30f ? 2 : 3);
+      qualityLevel = max(vocLevel, max(coLevel, dustLevel));
+    }
+    bool greenOn = false, orangeOn = false, redOn = false;
+    const unsigned long indicatorNow = millis();
+    if (WIFI && !core1WifiConnectedSnapshot) {
+      redOn = (indicatorNow % 1000UL) < 500UL;
+    } else if (WIFI && !core1BlynkConnectedSnapshot) {
+      orangeOn = (indicatorNow % 500UL) < 250UL;
+    } else if (!ready) {
+      orangeOn = (indicatorNow % 2000UL) < 1000UL;
+    } else {
+      greenOn = qualityLevel == 1;
+      orangeOn = qualityLevel == 2;
+      redOn = qualityLevel == 3;
+    }
+    digitalWrite(ledPin11, greenOn ? HIGH : LOW);
+    digitalWrite(ledPin12, orangeOn ? HIGH : LOW);
+    digitalWrite(ledPin13, redOn ? HIGH : LOW);
 
     // ── OLED ─────────────────────────────────────────────────────────────────
     uint32_t sensorOledStartMs = millis();
@@ -9585,6 +9887,20 @@ void sensorTask(void* pvParam)
     bool completedSnapshotReady = false;
     if (dataMutexTake(20) == pdTRUE) {
       sd.uvi=uvi; sd.dust_mg=dustDens;
+      sd.uv_raw_adc=uvRaw; sd.uv_mv=uvMillivolts;
+      sd.dust_raw_adc=voMeas;
+      sd.dust_sensor_v=voMeas >= 0 ? adcToSensorVoltage(voMeas) : SENSOR_UNAVAILABLE;
+      sd.dust_pulse_on_adc=dustPulseOnAdc; sd.dust_pulse_off_adc=dustPulseOffAdc;
+      sd.dust_pulse_ms=(uint32_t)dustPulseMs;
+      sd.co_sense_mv=coSenseMv; sd.co_sensor_v=coSensorVolts;
+      sd.co_a1_node_v=coA1NodeV; sd.co_a1_off_v=coA1OffV; sd.co_a1_on_v=coA1OnV;
+      sd.co_pwm_duty=co_duty; sd.co_cal_configured=coCalibrationConfigured();
+      sd.co_trend_state = !COsensorThere ? 2 :
+          ((millis() - coSensorStartedAtMs < CO_TREND_WARMUP_MS) ? 0 : coTrendState);
+      sd.co_trend_pct=coTrendState == 1 ? coTrendPercent : SENSOR_UNAVAILABLE;
+      sd.co_baseline_raw=coTrendState == 1 ? coTrendBaselineRaw : SENSOR_UNAVAILABLE;
+      sd.co_reference_ppm=coTrendState == 1 ? CO_initial_ppm : SENSOR_UNAVAILABLE;
+      sd.co_relative_index=coTrendState == 1 ? coRelativeIndex : SENSOR_UNAVAILABLE;
       sd.tvoc_ppb=tvoc; sd.eco2_ppm=eco2; sd.aqi=aqi;
       sd.sound_db=soundDb;
       sd.temp=t; sd.hum=h; sd.ens_fault=(ens_fail_count>=ENS_MAX_FAILS);
@@ -9703,6 +10019,13 @@ void blynkSendDashboardRoundRobin()
   snap.rssi = rssi;
   snap.wifi_qual = qual;
 
+  // V19-V22 remain available; the other cases are individual sensor values.
+  // Skipping them leaves their definitions and cases available for older clients.
+  if (!PUBLISH_LEGACY_SENSOR_PINS &&
+      (blynkDashboardRoundRobinIndex < 17 || blynkDashboardRoundRobinIndex > 20)) {
+    blynkDashboardRoundRobinIndex = (uint8_t)((blynkDashboardRoundRobinIndex + 1U) % 31U);
+    return;
+  }
   switch (blynkDashboardRoundRobinIndex) {
     case 0:  safeWrite (V1,  snap.sound_db); break;
     case 1:  safeWrite (V2,  snap.co_ppm); break;
@@ -9845,7 +10168,8 @@ void blynkQueueCoherentSnapshot(const Core1TelemetryPair& pair)
   //
   // V61 fields:
   // gpsUnix,deviceMs,lat,lng,sats,hdop,gpsFix,co,coRaw,heaterV,coPhase,
-  // coFault,coNoSensor,tvoc,eCO2,aqi,uvi,sound,dust
+  // coFault,coNoSensor,tvoc,eCO2,aqi,uvi,sound,dust,uvRaw,uvMv,dustRaw,dustV,
+  // dustPulseOn,dustPulseOff,dustPulseMs
   //
   // V62 fields:
   // gpsUnix,deviceMs,temp,hum,ensFault,roll,pitch,yaw,imuTemp,imuOk,pps,
@@ -11824,7 +12148,7 @@ void setup()
   pinMode(CO_ADC_PIN,   INPUT);
   pinMode(CO_A1_PIN,    INPUT);
   pinMode(UV_OUT_PIN,   INPUT);
-  pinMode(UV_REF_PIN,   INPUT);
+
   pinMode(DUST_ADC_PIN, INPUT);
 
   // ── ADC configuration ─────────────────────────────────────────────────────
@@ -11837,7 +12161,7 @@ void setup()
   analogSetPinAttenuation(CO_ADC_PIN,   ADC_11db);
   analogSetPinAttenuation(CO_A1_PIN,    ADC_11db);
   analogSetPinAttenuation(UV_OUT_PIN,   ADC_11db);
-  analogSetPinAttenuation(UV_REF_PIN,   ADC_11db);
+
   analogSetPinAttenuation(DUST_ADC_PIN, ADC_11db);
   Serial.println("[INIT] ADC configured (12-bit, per-pin 11dB)");
 
@@ -11955,6 +12279,13 @@ void setup()
   Serial.printf("[TASK] communications setup/loop Core %d; sensorTask Core 1 create=%s\n",
                 xPortGetCoreID(), sensorTaskCreateResult == pdPASS ? "OK" : "FAILED");
   esp_task_wdt_reset();
+  if (DUSTsensorThere) {
+    const BaseType_t dustTaskResult = xTaskCreatePinnedToCore(
+        dustSamplingTask, "dustSampler", 3072, NULL, 1, NULL, 1);
+    Serial.printf("[TASK] dustSampler Core 1 create=%s\n",
+                  dustTaskResult == pdPASS ? "OK" : "FAILED");
+  }
+  esp_task_wdt_reset();
 
   Serial.printf("[TASK] coherent telemetry: Core 1 snapshot producer only; Core 0 owns nonblocking TCP (loop core=%d)\n",
                 xPortGetCoreID());
@@ -11977,7 +12308,7 @@ void setup()
   // ── CO sensor startup ────────────────────────────────────────────────────
 #if 0  // v3.9.150: CO startup moved to sensorHardwareInit() on Core 1.
   if (COsensorThere) {
-    sens_val = sensor_reading_clean_air;
+    sens_val = 0; coSenseSampleValid = false;
     if (!coSensorPresent()) {
       Serial.println("[WARN] CO sensor not detected (GPIO36 floating)");
       engMsg("CO: sensor absent — check A0 wiring and divider");
@@ -12776,7 +13107,7 @@ void loop()
           blynkHandshakeActive = false;
           Blynk.disconnect();
 
-          // v3.9.10: a successful TCP probe only proves that YOUR_BLYNK_SERVER_IP:8084
+          // v3.9.10: a successful TCP probe only proves that <Blynk-server-IP>:8084
           // accepts TCP. The Blynk protocol still has to authenticate the
           // device. Do NOT tear down WiFi after the first login/handshake
           // timeout; doing that created the endless WiFi/Blynk reconnect loop
