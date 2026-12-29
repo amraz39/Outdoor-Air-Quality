@@ -690,7 +690,7 @@ struct Core1TelemetryPair;
 //     requires a fresh unresolved streak of at least two HTTP failures.
 //   - V4 remains 1 second, V61/V62 remain an immutable timestamp pair, normal
 //     802.11b/g/n remains enabled, and Core 1 remains free of network calls.
-#define FIRMWARE_VERSION "3.9.239"
+#define FIRMWARE_VERSION "3.9.244"
 
 // v3.9.198 EARLY SESSION-PATH RECOVERY + FIRST-DISCONNECT OWNERSHIP
 //   - The v3.9.197 trace lost RESPONSE 691 while WiFi, heap and both cores were
@@ -2062,9 +2062,9 @@ struct Core1TelemetryPair;
 //   GPIO33    — INMP441 I2S SD  (data in) [freed from NO2 analogue]
 //   GPIO4     — CO PWM (LEDC, direct to D2 on heater board)
 //   GPIO18    — Dust IR LED (active LOW)
-//   GPIO14    — LED green   (CO ≤ 10 ppm)
-//   GPIO27    — LED orange  (CO 10–20 ppm)
-//   GPIO15    — LED red     (CO > 20 ppm) [GPIO26 freed for I2S WS]
+//   GPIO14    — LED orange (D14)
+//   GPIO27    — LED green  (D27)
+//   GPIO15    — LED red    (D15) [GPIO26 freed for I2S WS]
 //   GPIO19    — Buzzer
 //
 // ─── VOLTAGE DIVIDERS v2.0 ───────────────────────────────────────────────────
@@ -4704,9 +4704,23 @@ bool inmp441Initialized = false;
 #define DUST_ADC_PIN  32    //    ADC1_CH4 — GP2Y1010 Vo (via 10k+10k divider)
 
 // ─── DIGITAL PINS ────────────────────────────────────────────────────────────
-#define ledPin11   14    // GREEN  CO ≤ 10 ppm
-#define ledPin12   27    // ORANGE CO 10–20 ppm  (ADC2, output only — no WiFi conflict)
-#define ledPin13   15    // RED    CO > 20 ppm   (GPIO26 freed for I2S WS)
+// Default relative-signal LED thresholds for older secrets.h files.
+#ifndef CO_LED_GREEN_ORANGE_RATIO
+#define CO_LED_GREEN_ORANGE_RATIO 1.25f
+#endif
+#ifndef CO_LED_ORANGE_RATIO
+#define CO_LED_ORANGE_RATIO 1.5f
+#endif
+#ifndef CO_LED_ORANGE_RED_RATIO
+#define CO_LED_ORANGE_RED_RATIO 1.75f
+#endif
+#ifndef CO_LED_RED_RATIO
+#define CO_LED_RED_RATIO 2.0f
+#endif
+
+#define ledPin11   27    // GREEN  D27 (ADC2, output only — no WiFi conflict)
+#define ledPin12   14    // ORANGE D14
+#define ledPin13   15    // RED    D15 (GPIO26 freed for I2S WS)
 #define buzzPin    19    // Passive buzzer
 #define dustLED    18    // Sharp GP2Y1010 IR LED (active LOW)
 #define CO_PWM_PIN  4    // CO heater D2 PWM (direct to NPN base via 1kΩ on board)
@@ -5046,6 +5060,7 @@ struct SensorData {
   bool     co_cal_configured;
   float    co_trend_pct, co_baseline_raw, co_reference_ppm, co_relative_index;
   int      co_trend_state; // 0 warming/waiting, 1 ready, 2 invalid
+  int      led_mode; // commanded LED pattern, appended to V62
   float    temp, hum;                   // AHT2x
   bool     ens_fault;
   float    angle[3], imu_temp;
@@ -5331,7 +5346,7 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
            (unsigned long)snapshot.dust_pulse_ms);
 
   const int v62Length = snprintf(pair.v62, sizeof(pair.v62),
-           "%ld,%lu,%.2f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.7f,%.7f,%.1f,%.2f,%.1f,%lu,%ld,%u,%d,%.3f,%d,%d,%.2f,%.1f,%.7f,%d,%.3f,%.3f,%.3f,%.3f",
+           "%ld,%lu,%.2f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.7f,%.7f,%.1f,%.2f,%.1f,%lu,%ld,%u,%d,%.3f,%d,%d,%.2f,%.1f,%.7f,%d,%.3f,%.3f,%.3f,%.3f,%d",
            pair.gpsUnix, (unsigned long)pair.deviceMs,
            snapshot.temp, snapshot.hum, snapshot.ens_fault ? 1 : 0,
            snapshot.angle[0], snapshot.angle[1], snapshot.angle[2], snapshot.imu_temp,
@@ -5344,7 +5359,7 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
            snapshot.co_cal_configured ? 1 : 0, snapshot.co_trend_pct,
            snapshot.co_baseline_raw, snapshot.co_reference_ppm, snapshot.co_trend_state,
            snapshot.co_relative_index, snapshot.co_a1_node_v,
-           snapshot.co_a1_off_v, snapshot.co_a1_on_v);
+           snapshot.co_a1_off_v, snapshot.co_a1_on_v, snapshot.led_mode);
 
   if (v61Length < 0 || (size_t)v61Length >= sizeof(pair.v61) ||
       v62Length < 0 || (size_t)v62Length >= sizeof(pair.v62)) {
@@ -9359,6 +9374,81 @@ void inertialNav()
 // loop would not create the requested isolation.
 static volatile bool sensorHardwareReady = false;
 
+// The LED task owns the GPIOs; slow sensor I/O cannot stretch its blink.
+static portMUX_TYPE statusLedMux = portMUX_INITIALIZER_UNLOCKED;
+static bool statusLedReady = false;
+static int statusLedQuality = 0;
+static int statusLedMode = 12;
+static bool statusLedTaskStarted = false;
+
+static void statusLedTask(void* parameter)
+{
+  (void)parameter;
+  enum StartupStage { START_ORANGE, WAIT_WIFI, WAIT_BLYNK, WAIT_SENSORS, RUNNING };
+  StartupStage stage = START_ORANGE;
+  unsigned long stageStarted = millis();
+  for (;;) {
+    const unsigned long now = millis();
+    const bool wifi = !WIFI || core1WifiConnectedSnapshot;
+    const bool blynk = !WIFI || core1BlynkConnectedSnapshot;
+    bool ready;
+    int quality;
+    portENTER_CRITICAL(&statusLedMux);
+    ready = statusLedReady;
+    quality = statusLedQuality;
+    portEXIT_CRITICAL(&statusLedMux);
+
+    if (stage != RUNNING) {
+      if (stage == START_ORANGE && now - stageStarted >= 2000UL) {
+        stage = WAIT_WIFI;
+        stageStarted = now;
+      } else if (stage != START_ORANGE && !wifi && stage != WAIT_WIFI) {
+        stage = WAIT_WIFI;
+        stageStarted = now;
+      } else if (stage == WAIT_WIFI && wifi && now - stageStarted >= 2000UL) {
+        stage = WAIT_BLYNK;
+        stageStarted = now;
+      } else if (stage == WAIT_BLYNK && blynk && now - stageStarted >= 2000UL) {
+        stage = WAIT_SENSORS;
+      } else if (stage == WAIT_SENSORS && !blynk) {
+        stage = WAIT_BLYNK;
+        stageStarted = now;
+      } else if (stage == WAIT_SENSORS && ready) {
+        stage = RUNNING;
+      }
+    }
+
+    int mode;
+    if (stage == START_ORANGE) mode = 12;
+    else if (stage == WAIT_WIFI) mode = 8;
+    else if (stage == WAIT_BLYNK) mode = 9;
+    else if (stage == WAIT_SENSORS) mode = 11;
+    else if (!wifi) mode = 0;
+    else if (!blynk) mode = 1;
+    else if (quality == 5) mode = 5;
+    else if (!ready) mode = 2;
+    else mode = quality == 1 ? 3 : (quality == 2 ? 6 : (quality == 3 ? 4 : 7));
+
+    const bool slow = now % 1000UL < 500UL;
+    const bool fast = now % 500UL < 250UL;
+    const bool sensorBlink = now % 2000UL < 1000UL;
+    const bool red = (mode == 0 && slow) || mode == 5 || mode == 7 ||
+                     (mode == 8 && slow) || mode == 9 || (mode == 11 && slow);
+    const bool orange = (mode == 1 && fast) || (mode == 2 && sensorBlink) ||
+                        mode == 4 || mode == 6 || mode == 7 || mode == 8 ||
+                        mode == 9 || mode == 12 || (mode == 11 && slow);
+    const bool green = mode == 3 || mode == 6 || (mode == 9 && slow) ||
+                       (mode == 11 && slow);
+    digitalWrite(ledPin11, green ? HIGH : LOW);
+    digitalWrite(ledPin12, orange ? HIGH : LOW);
+    digitalWrite(ledPin13, red ? HIGH : LOW);
+    portENTER_CRITICAL(&statusLedMux);
+    statusLedMode = mode;
+    portEXIT_CRITICAL(&statusLedMux);
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
 static void sensorOutputTask(void* pvParam)
 {
   while (!setupDone || !sensorHardwareReady) vTaskDelay(pdMS_TO_TICKS(10));
@@ -9380,9 +9470,7 @@ static void sensorHardwareInit()
 {
   sensorLogPrintf("[TASK] sensor hardware init on Core %d\n", xPortGetCoreID());
 
-  pinMode(ledPin11,OUTPUT); digitalWrite(ledPin11,LOW);
-  pinMode(ledPin12,OUTPUT); digitalWrite(ledPin12,LOW);
-  pinMode(ledPin13,OUTPUT); digitalWrite(ledPin13,LOW);
+  // The status LED task has already initialized and owns the three LEDs.
   pinMode(PPS_LED_PIN, OUTPUT); setPpsLed(false);
   if (DUSTsensorThere) {
     pinMode(dustLED, OUTPUT); digitalWrite(dustLED, HIGH);
@@ -9821,43 +9909,76 @@ void sensorTask(void* pvParam)
 #endif
     sensorStageRecord("INAV/BMI160", millis() - sensorInavStartMs, &sensorStageMaxInavMs);
 
-    // ── LED control ──────────────────────────────────────────────────────────
+    // Status first, then the worst valid level among ENS160, CO and dust.
+    // The CO ratio is a project indicator, not a CO concentration or alarm.
     float cppm = COsensorThere ? last_CO_ppm : SENSOR_UNAVAILABLE;
-    // Priority: Wi-Fi, Blynk, sensor readiness, then a local three-level score.
-    // The score is the worst of the ENS160 VOC category, CO and dust bands.
-    // Dust and CO cutoffs are project-specific indicators, not official AQI.
     bool coStatusOk = false;
     if (dataMutexTake(5) == pdTRUE) {
       coStatusOk = !sd.co_fault && !sd.co_no_sensor;
       xSemaphoreGive(dataMutex);
     }
-    const bool ready = ENSsensorThere && ensOK && isfinite(aqi) && aqi >= 1 && aqi <= 5 &&
-                       millis() >= 180000UL && COsensorThere && coStatusOk &&
-                       coIndicatorValid && isfinite(cppm) && cppm >= 0 &&
-                       DUSTsensorThere && isfinite(dustDens) && dustDens >= 0;
-    int qualityLevel = 0; // 0 unavailable; 1 green, 2 orange, 3 red
-    if (ready) {
-      const int vocLevel = aqi <= 2 ? 1 : (aqi <= 3 ? 2 : 3);
-      const int coLevel = cppm <= 10 ? 1 : (cppm <= 20 ? 2 : 3);
-      const int dustLevel = dustDens < 0.10f ? 1 : (dustDens < 0.30f ? 2 : 3);
-      qualityLevel = max(vocLevel, max(coLevel, dustLevel));
+    const bool vocReady = ENSsensorThere && ensOK && isfinite(aqi) && aqi >= 1 && aqi <= 5;
+    const bool dustReady = DUSTsensorThere && isfinite(dustDens) && dustDens >= 0;
+    const bool coPpmReady = COsensorThere && coStatusOk && coIndicatorValid && isfinite(cppm) && cppm >= 0;
+    const bool coRelativeReady = COsensorThere && coStatusOk && coTrendState == 1 &&
+        millis() - coSensorStartedAtMs >= CO_TREND_WARMUP_MS &&
+        isfinite(coRelativeIndex) && coRelativeIndex >= 0 && CO_initial_ppm > 0;
+    const bool ready = (!ENSsensorThere || vocReady) && (!DUSTsensorThere || dustReady) &&
+                       (!COsensorThere || coPpmReady || coRelativeReady) &&
+                       (ENSsensorThere || DUSTsensorThere || COsensorThere);
+    int qualityLevel = 0;
+    if (vocReady) qualityLevel = max(qualityLevel, (int)aqi);
+    if (dustReady) qualityLevel = max(qualityLevel, dustDens < 0.05f ? 1 : (dustDens < 0.10f ? 2 : (dustDens < 0.20f ? 3 : (dustDens < 0.30f ? 4 : 5))));
+    if (coPpmReady) qualityLevel = max(qualityLevel, cppm <= 5 ? 1 : (cppm <= 10 ? 2 : (cppm <= 15 ? 3 : (cppm <= 20 ? 4 : 5))));
+    else if (coRelativeReady) {
+      const float ratio = coRelativeIndex / CO_initial_ppm;
+      qualityLevel = max(qualityLevel, ratio < CO_LED_GREEN_ORANGE_RATIO ? 1 : (ratio < CO_LED_ORANGE_RATIO ? 2 : (ratio < CO_LED_ORANGE_RED_RATIO ? 3 : (ratio < CO_LED_RED_RATIO ? 4 : 5))));
     }
     bool greenOn = false, orangeOn = false, redOn = false;
+    // Modes 8, 9 and 11 are startup: orange marks connection setup, red tracks Wi-Fi and
+    // green tracks Blynk. The latch prevents later faults looking like boot.
+    static bool indicatorStartupComplete = false;
+    const bool wifiReady = !WIFI || core1WifiConnectedSnapshot;
+    const bool blynkReady = !WIFI || core1BlynkConnectedSnapshot;
     const unsigned long indicatorNow = millis();
-    if (WIFI && !core1WifiConnectedSnapshot) {
-      redOn = (indicatorNow % 1000UL) < 500UL;
+    if (ready && wifiReady && blynkReady) indicatorStartupComplete = true;
+    int ledMode;
+    if (!indicatorStartupComplete) {
+      orangeOn = true;
+      if (!wifiReady) {
+        ledMode = 8; redOn = (indicatorNow % 1000UL) < 500UL;
+      } else if (!blynkReady) {
+        ledMode = 9; redOn = true; greenOn = (indicatorNow % 1000UL) < 500UL;
+      } else {
+        // Connections are ready; blink together until enabled sensors are ready.
+        ledMode = 11;
+        greenOn = orangeOn = redOn = (indicatorNow % 1000UL) < 500UL;
+      }
+    } else if (WIFI && !core1WifiConnectedSnapshot) {
+      ledMode = 0; redOn = (indicatorNow % 1000UL) < 500UL;
     } else if (WIFI && !core1BlynkConnectedSnapshot) {
-      orangeOn = (indicatorNow % 500UL) < 250UL;
+      ledMode = 1; orangeOn = (indicatorNow % 500UL) < 250UL;
+    } else if (qualityLevel == 5) {
+      ledMode = 5; redOn = true;
     } else if (!ready) {
-      orangeOn = (indicatorNow % 2000UL) < 1000UL;
+      ledMode = 2; orangeOn = (indicatorNow % 2000UL) < 1000UL;
     } else {
-      greenOn = qualityLevel == 1;
-      orangeOn = qualityLevel == 2;
-      redOn = qualityLevel == 3;
+      ledMode = qualityLevel == 1 ? 3 : (qualityLevel == 2 ? 6 : (qualityLevel == 3 ? 4 : 7));
+      greenOn = ledMode == 3 || ledMode == 6;
+      orangeOn = ledMode == 6 || ledMode == 4 || ledMode == 7;
+      redOn = ledMode == 7;
     }
-    digitalWrite(ledPin11, greenOn ? HIGH : LOW);
-    digitalWrite(ledPin12, orangeOn ? HIGH : LOW);
-    digitalWrite(ledPin13, redOn ? HIGH : LOW);
+    portENTER_CRITICAL(&statusLedMux);
+    statusLedReady = ready;
+    statusLedQuality = qualityLevel;
+    if (statusLedTaskStarted) ledMode = statusLedMode;
+    portEXIT_CRITICAL(&statusLedMux);
+    if (!statusLedTaskStarted) {
+      // Allocation failure fallback: retain the previous sensor-loop behavior.
+      digitalWrite(ledPin11, greenOn ? HIGH : LOW);
+      digitalWrite(ledPin12, orangeOn ? HIGH : LOW);
+      digitalWrite(ledPin13, redOn ? HIGH : LOW);
+    }
 
     // ── OLED ─────────────────────────────────────────────────────────────────
     uint32_t sensorOledStartMs = millis();
@@ -9886,6 +10007,7 @@ void sensorTask(void* pvParam)
     SensorData completedSnapshot;
     bool completedSnapshotReady = false;
     if (dataMutexTake(20) == pdTRUE) {
+      sd.led_mode=ledMode;
       sd.uvi=uvi; sd.dust_mg=dustDens;
       sd.uv_raw_adc=uvRaw; sd.uv_mv=uvMillivolts;
       sd.dust_raw_adc=voMeas;
@@ -11956,6 +12078,12 @@ static void core0StallRecoveryReportPrevious()
 
 void setup()
 {
+  // Show startup immediately, before slower serial/network/sensor setup.
+  pinMode(ledPin11, OUTPUT); digitalWrite(ledPin11, LOW);
+  pinMode(ledPin12, OUTPUT); digitalWrite(ledPin12, HIGH);
+  pinMode(ledPin13, OUTPUT); digitalWrite(ledPin13, LOW);
+  statusLedTaskStarted = xTaskCreatePinnedToCore(statusLedTask, "statusLED", 2048,
+                                                 NULL, 2, NULL, 1) == pdPASS;
   // v3.9.125 FIX: field logs showed the CONNECTING-state Blynk.run() call
   // (conn.connect() + sendCmd(HW_LOGIN)) taking a highly repeatable
   // ~2.8-3.0s, with every socket-level primitive (connect/write/select)

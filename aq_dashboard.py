@@ -1,4 +1,7 @@
 # Outdoor Air Quality Station — ESP32 Dashboard for Windows PC
+# v2.21 — Red stale INAV map trail
+#   - Plot IMU STALE positions in red and stop adding points on LOST.
+#
 # v2.20 — Coherent history, graph hover and CO health
 #   - Graph V61/V62 history and live values, with hover details.
 #   - Show a valid CO reading with no reported fault in green.
@@ -202,6 +205,7 @@
 
 import math
 from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS
+from led_indicator import led_states
 from telemetry_capture import CsvCapture
 import os
 import re
@@ -843,7 +847,7 @@ class DiagnosticEventMonitor:
 _event_journal = EventJournal(EVENT_CSV_PATH, JOURNAL_ALERT_QUEUE)
 _event_monitor = DiagnosticEventMonitor(_event_journal)
 _event_journal.log(
-    "DASHBOARD_STARTED", details=f"Dashboard v2.20; journal={EVENT_CSV_PATH.name}")
+    "DASHBOARD_STARTED", details=f"Dashboard v2.21; journal={EVENT_CSV_PATH.name}")
 
 # ============================================================
 # COLOR THEME
@@ -985,7 +989,7 @@ def wifi_color_for(quality):
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-DASHBOARD_VERSION = "2.20"
+DASHBOARD_VERSION = "2.26"
 
 app = ctk.CTk()
 app.title(f"Outdoor Air Quality Station — ESP32 Dashboard v{DASHBOARD_VERSION}")
@@ -1002,8 +1006,21 @@ ctk.CTkLabel(header, text="🌤️  Outdoor Air Quality Station", font=FONT_TITL
 ctk.CTkLabel(header, text=f"({WIFI_SSID})", font=FONT_LABEL,
              text_color=TXT_DIM).pack(side="left", padx=(10, 0))
 
-status_wrap = ctk.CTkFrame(header, fg_color="transparent")
-status_wrap.pack(side="right")
+status_area = ctk.CTkFrame(header, fg_color="transparent")
+status_area.pack(side="right")
+status_wrap = ctk.CTkFrame(status_area, fg_color="transparent")
+status_wrap.pack(anchor="w")
+
+led_wrap = ctk.CTkFrame(status_area, fg_color=CARD, corner_radius=8,
+                        border_width=1, border_color=BORDER)
+led_wrap.pack(anchor="w", pady=(4, 0))
+label_led_availability = ctk.CTkLabel(led_wrap, text="Status —", font=FONT_LABEL, text_color=ACCENT)
+label_led_availability.pack(side="left", padx=(9, 5), pady=3)
+led_dot_red = ctk.CTkLabel(led_wrap, text="●", font=("Segoe UI", 20), width=20, text_color="#48232b")
+led_dot_orange = ctk.CTkLabel(led_wrap, text="●", font=("Segoe UI", 20), width=20, text_color="#49351c")
+led_dot_green = ctk.CTkLabel(led_wrap, text="●", font=("Segoe UI", 20), width=20, text_color="#193d2b")
+for led_dot in (led_dot_red, led_dot_orange, led_dot_green):
+    led_dot.pack(side="left", padx=(0, 2), pady=3)
 
 label_status = ctk.CTkLabel(status_wrap, text="⬤  OFFLINE", font=FONT_SECTION,
                              text_color=RED)
@@ -1612,6 +1629,8 @@ def show_all_points():
 ctk.CTkButton(map_toolbar, text="🔎  Show All Points", command=show_all_points,
               fg_color="#1e3a5f", hover_color=ACCENT, font=FONT_LABEL,
               corner_radius=8, width=170).pack(side="left")
+ctk.CTkLabel(map_toolbar, text="Blue: GPS / recent IMU    Red: stale IMU estimate",
+             font=FONT_SMALL, text_color=TXT_SUB).pack(side="left", padx=12)
 
 # The stock map widget uses a generic User-Agent and prefetches tiles. Request
 # only visible tiles with an app identity and retain them locally for 7 days.
@@ -1660,9 +1679,13 @@ map_widget.set_zoom(1)
 map_widget.set_position(0, 0)
 
 _position_trail = []      # in-memory trail of (lat, lng) collected this session
+_position_styles = []     # True for stale IMU estimates, False for GPS/recent
+_position_breaks = []     # do not connect across LOST or missing telemetry
 MAX_TRAIL_POINTS = 500
 _map_marker = None
-_map_path = None
+_map_marker_stale = None
+_map_paths = []           # (stale flag, map path) for contiguous trail segments
+_map_break_before_next = False
 _map_has_centered = False
 
 
@@ -2536,7 +2559,7 @@ def _apply_coherent_snapshot(snapshot):
 
 
 def _apply_values(values):
-    global _last_values, _coherent_raw_values
+    global _last_values, _coherent_raw_values, _map_break_before_next
     _coherent_raw_values = dict(values)
     values = dict(values)
     # Never substitute individual pin values when the paired stream is stale.
@@ -2681,43 +2704,98 @@ def _apply_values(values):
             label_widget.configure(text=fmt_int(values.get(key), unit))
 
     # ---- Location / map ----
+    # The firmware's state 2 covers the IMU STALE prediction window. State 3
+    # is LOST: its coordinates are held, not a new position measurement.
     lat = lng = None
     source = "—"
-    if inav_location:
+    is_stale = False
+    state = int(inav_state) if inav_state is not None and math.isfinite(inav_state) else None
+    if state == 3:
+        _map_break_before_next = True
+        v_map_source.configure(text="Source: INAV LOST — last position held", text_color=RED)
+        if _map_marker is not None:
+            _map_marker.set_text("Station (position held)")
+    elif inav_location and state in (0, 1, 2):
         lat, lng = inav_location
-        source = "INAV (fused)"
+        is_stale = state == 2
+        source = "INAV (IMU STALE estimate)" if is_stale else "INAV (fused)"
     elif gps_location:
         lat, lng = gps_location
         source = "GPS (raw)"
+    else:
+        _map_break_before_next = True
+        v_map_source.configure(text="Source: no live position — last point held", text_color=TXT_SUB)
+
     if lat is not None and lng is not None:
         _current_coords["lat"], _current_coords["lng"] = lat, lng
-        v_map_source.configure(text=f"Source: {source}")
+        v_map_source.configure(text=f"Source: {source}", text_color=RED if is_stale else TXT_SUB)
         v_map_coords.configure(text=f"Lat: {lat:.6f}\nLng: {lng:.6f}")
         v_map_extra.configure(
             text=(f"Sats: {fmt_int(values.get('sats'))}   "
                   f"HDOP: {fmt(values.get('hdop'), decimals=2)}   "
                   f"Speed: {fmt(values.get('inav_speed'), ' m/s')}   "
                   f"Heading: {fmt(values.get('inav_heading'), '°', 0)}"))
-        _position_trail.append((lat, lng))
-        if len(_position_trail) > MAX_TRAIL_POINTS:
-            del _position_trail[0]
-        _update_map(lat, lng)
+        # Do not draw a false correction line from stale IMU to recovered GPS.
+        if _position_styles and _position_styles[-1] and not is_stale:
+            _map_break_before_next = True
+        point = (lat, lng)
+        if (not _position_trail or point != _position_trail[-1] or
+                is_stale != _position_styles[-1] or _map_break_before_next):
+            _position_trail.append(point)
+            _position_styles.append(is_stale)
+            _position_breaks.append(_map_break_before_next)
+            if len(_position_trail) > MAX_TRAIL_POINTS:
+                del _position_trail[0]
+                del _position_styles[0]
+                del _position_breaks[0]
+            _map_break_before_next = False
+            _update_map(lat, lng, is_stale)
+        elif _map_marker is not None:
+            _map_marker.set_text("Station (IMU stale)" if is_stale else "Station")
 
 
-def _update_map(lat, lng):
-    """Move the marker/path on the live OSM map widget to the latest fix."""
-    global _map_marker, _map_path, _map_has_centered
+def _map_trail_segments():
+    """Group contiguous positions by accuracy without bridging missing data."""
+    segments = []
+    for i, point in enumerate(_position_trail):
+        stale = _position_styles[i]
+        if i == 0 or _position_breaks[i]:
+            segments.append((stale, [point]))
+        elif stale != _position_styles[i - 1]:
+            segments.append((stale, [_position_trail[i - 1], point]))
+        else:
+            segments[-1][1].append(point)
+    return [(stale, points) for stale, points in segments if len(points) >= 2]
 
-    if _map_marker is None:
-        _map_marker = map_widget.set_marker(lat, lng, text="Station")
+
+def _update_map(lat, lng, is_stale):
+    """Move the marker and draw normal and stale sections in distinct colors."""
+    global _map_marker, _map_marker_stale, _map_has_centered
+    marker_color = RED if is_stale else "#3e69cb"
+    marker_text = "Station (IMU stale)" if is_stale else "Station"
+    if _map_marker is None or _map_marker_stale != is_stale:
+        if _map_marker is not None:
+            _map_marker.delete()
+        _map_marker = map_widget.set_marker(lat, lng, text=marker_text,
+                                           marker_color_circle=marker_color,
+                                           marker_color_outside=marker_color)
+        _map_marker_stale = is_stale
     else:
         _map_marker.set_position(lat, lng)
+        _map_marker.set_text(marker_text)
 
-    if len(_position_trail) >= 2:
-        if _map_path is None:
-            _map_path = map_widget.set_path(_position_trail)
+    segments = _map_trail_segments()
+    for index, (stale, points) in enumerate(segments):
+        if index < len(_map_paths) and _map_paths[index][0] == stale:
+            _map_paths[index][1].set_position_list(points)
         else:
-            _map_path.set_position_list(_position_trail)
+            if index < len(_map_paths):
+                _map_paths[index][1].delete()
+                _map_paths[index] = (stale, map_widget.set_path(points, color=RED if stale else "#3e69cb", width=5))
+            else:
+                _map_paths.append((stale, map_widget.set_path(points, color=RED if stale else "#3e69cb", width=5)))
+    while len(_map_paths) > len(segments):
+        _map_paths.pop()[1].delete()
 
     if not _map_has_centered:
         map_widget.set_position(lat, lng)
@@ -2791,7 +2869,24 @@ def clear_dashboard():
 # STARTUP
 # ============================================================
 
+def _refresh_led_dots():
+    # Modes are sampled with V62. Never show a stale pattern as live.
+    fresh = (_device_connected and _coherent_snapshot_at and
+             time.monotonic() - _coherent_snapshot_at <= COHERENT_DISPLAY_TIMEOUT_S)
+    mode = _coherent_snapshot.get("led_mode") if fresh else None
+    states = led_states(mode, time.monotonic() * 1000)
+    label_led_availability.configure(text="Status" if states is not None else "Status —")
+    states = states if states is not None else (False, False, False)
+    for dot, on, bright, dark in zip(
+            (led_dot_red, led_dot_orange, led_dot_green), states,
+            ("#ff4d4d", "#ff9d19", "#00e676"),
+            ("#48232b", "#49351c", "#193d2b")):
+        dot.configure(text_color=bright if on else dark)
+    app.after(100, _refresh_led_dots)
+
+
 clear_dashboard()
+app.after(100, _refresh_led_dots)
 threading.Thread(target=_poll_worker, daemon=True).start()
 threading.Thread(target=_poll_coherent_worker, daemon=True).start()
 app.after(1000, _expire_coherent_snapshot)

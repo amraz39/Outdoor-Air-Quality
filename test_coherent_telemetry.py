@@ -22,6 +22,13 @@ class CoherentTelemetryTests(unittest.TestCase):
         _, values = parse_pair(self.v61, self.v62 + ',3.600,5.000,0.100')
         self.assertEqual((values['co_a1_node_v'], values['co_a1_off_v'], values['co_a1_on_v']), (3.6, 5.0, 0.1))
 
+    def test_led_command_is_optional_and_decoded(self):
+        _, old = parse_pair(self.v61, self.v62 + ',3.600,5.000,0.100')
+        self.assertIsNone(old['led_mode'])
+        for mode in range(12):
+            _, new = parse_pair(self.v61, self.v62 + ',3.600,5.000,0.100,' + str(mode))
+            self.assertEqual(new['led_mode'], mode)
+
     def test_graph_history_uses_published_dust_and_ready_co_index(self):
         now = datetime.now().replace(microsecond=0)
         stamp = str(int(now.timestamp() * 1000))

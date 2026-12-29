@@ -18,7 +18,7 @@ EXTRA_FIELDS = ("uv_raw_adc", "uv_mv", "dust_raw_adc", "dust_sensor_v",
                 "dust_pulse_on_adc", "dust_pulse_off_adc", "dust_pulse_ms")
 V62_EXTRA_FIELDS = ("co_sense_mv", "co_sensor_v", "co_pwm_duty", "co_cal_configured",
                     "co_trend_pct", "co_baseline_raw", "co_reference_ppm", "co_trend_state", "co_relative_index",
-                    "co_a1_node_v", "co_a1_off_v", "co_a1_on_v")
+                    "co_a1_node_v", "co_a1_off_v", "co_a1_on_v", "led_mode")
 SENSOR_FIELDS = tuple(dict.fromkeys(V61_FIELDS[2:] + V62_FIELDS[2:] + EXTRA_FIELDS + V62_EXTRA_FIELDS + ("dust_pulse_delta",)))
 
 

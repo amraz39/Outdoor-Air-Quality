@@ -1,7 +1,7 @@
 # Outdoor Air Quality Station — ESP32
 
-Current firmware: **v3.9.239**
-Current Windows dashboard: **v2.20** (`aq_dashboard.py`)
+Current firmware: **v3.9.244**
+Current Windows dashboard: **v2.26** (`aq_dashboard.py`)
 Target board package: **Arduino-ESP32 3.3.12**
 Backend: **self-hosted Blynk 0.41.18 / legacy Blynk protocol 0.6.1**
 Primary sketch: `AirQualityOutdoor_ESP32_Blynk.ino`
@@ -13,6 +13,8 @@ all WiFi/lwIP work, Blynk protocol traffic and the independent HTTP record
 stream; Core 1 owns sensors and immutable snapshot production.
 
 ## Current status
+
+Dashboard v2.21 plots IMU STALE position estimates in red while the firmware reports that state. When INAV reports LOST, the map holds the last point and adds no new points; it does not draw a line across a later reconnection. These positions are estimates and can drift.
 
 Dashboard v2.20 uses V61/V62 history and matched live samples for all four graphs. Dust graphs the same published concentration as the dust tile; the CO graph shows the signal index rather than calibrated ppm. Hover over a plotted point to see its time and value. CO health is green when its raw reading is available and no CO fault is reported.
 
@@ -298,6 +300,10 @@ Create `secrets.h` beside the INO and do not commit it. The file is ignored by G
 #define GPS_DEBUG_PRINTOUT false
 #define ANALOG_DEBUG_PRINTOUT false
 const float CO_initial_ppm = 2.0f;
+#define CO_LED_GREEN_ORANGE_RATIO 1.25f
+#define CO_LED_ORANGE_RATIO 1.5f
+#define CO_LED_ORANGE_RED_RATIO 1.75f
+#define CO_LED_RED_RATIO 2.0f
 ```
 
 `CO_initial_ppm` sets the assumed starting reference for the CO signal index. It does not calibrate the sensor or make the index a measured CO concentration.
@@ -310,7 +316,7 @@ This firmware targets the self-hosted legacy server, not current Blynk Cloud. Do
 
 ## Windows dashboard (`aq_dashboard.py`)
 
-Dashboard v2.20 is a read-mostly Windows monitoring application for the local legacy Blynk server. It displays the current sensor/navigation values, the coherent V61/V62 record, diagnostics, maps and bounded history graphs. All Tk widget changes are applied on the main GUI thread; independent HTTP workers have their own `requests.Session` instances.
+Dashboard v2.21 is a read-mostly Windows monitoring application for the local legacy Blynk server. It displays the current sensor/navigation values, the coherent V61/V62 record, diagnostics, maps and bounded history graphs. All Tk widget changes are applied on the main GUI thread; independent HTTP workers have their own `requests.Session` instances.
 
 Install the required packages:
 
@@ -440,7 +446,7 @@ Do not enable an absent analogue sensor. Floating ADC inputs must never be inter
 | GP2Y1010 analogue / LED | GPIO 32 / 18 | ADC1 + digital output | enabled |
 | ML8511 OUT | GPIO 35 | ADC1, direct; sensor powered from 3.3 V | enabled |
 | Buzzer | GPIO 19 | LEDC | enabled when required |
-| CO status LEDs | GPIO 14, 27, 15 | digital outputs | enabled with MQ-7 |
+| Status LEDs | Orange GPIO 14 (D14), green GPIO 27 (D27), red GPIO 15 (D15) | digital outputs | enabled |
 
 ### Dust pulse diagnostic
 
@@ -448,9 +454,9 @@ Approximately every five seconds, the firmware saves an ADC sample during the no
 
 ### Status and air indicator LEDs
 
-The LEDs use the following priority after sensor initialization: red flashes at 1 Hz when Wi-Fi is disconnected; orange flashes at 2 Hz when Wi-Fi is connected but Blynk is disconnected; orange flashes at 0.5 Hz while an enabled air sensor is unavailable or warming up. Once ready, a steady green, orange, or red LED indicates local level 1, 2, or 3 respectively. Indicators update on the sensor task cycle, so blocking operations can delay them.
+At startup orange alone stays on for at least two seconds. While waiting for Wi-Fi, red blinks (0.5 s on/off) for at least two seconds; once Wi-Fi is connected red stays on. While waiting for Blynk, green blinks (0.5 s on/off) for at least two seconds. Once connected, all three LEDs blink together (0.5 s on/off) until all enabled sensors are ready, then the air-quality display starts immediately. If a sensor remains faulty, the warm-up indication continues. The LED outputs use their own Core 1 task, so sensor I/O does not directly control blink timing. If that task cannot be created, the sketch falls back to sensor-loop updates. Once startup has completed, a later Wi-Fi failure flashes red, a Blynk failure flashes orange, and a sensor fault flashes orange; a valid level-5 air reading overrides a sensor fault. Once ready, the combined index uses green / green+orange / orange / orange+red / red for levels 1–5. The dashboard shows red, orange and green dots in a cyan-labeled Status frame below connection status based on the V62 LED mode. Blink animation uses dashboard time and may not be in phase with the physical LEDs. Dots dim and are marked unavailable if live telemetry is missing; they do not measure the physical LEDs.
 
-The local score is the worst of three bands: ENS160 UBA VOC index 1–2 / 3 / 4–5; calibrated MQ-7 estimated CO at ≤10 / >10–20 / >20 ppm; and GP2Y1010 estimated total dust at <0.10 / 0.10–<0.30 / ≥0.30 mg/m³. The CO and dust cutoffs are project-specific heuristics, not official AQI categories. UV, temperature, humidity, GPS and sound do not enter this score. The ENS160 is intended for indoor VOC assessment, and the dust sensor does not distinguish PM2.5. No CO calibration points have been supplied, so the CO ppm and the combined LED score remain unavailable. This is not an official AQI or a CO safety alarm.
+The combined index is the highest of the three sensor levels, inspired by the maximum-subindex approach used in regulatory AQIs. The [EPA describes the maximum-subindex method](https://19january2021snapshot.epa.gov/outdoor-air-quality-data/about-air-data-reports_.html); the [ENS160 datasheet](https://www.sciosense.com/wp-content/uploads/2023/12/ENS160-Datasheet.pdf) describes its separate indoor VOC index. ENS160 uses its own 1–5 VOC index. Estimated dust thresholds in mg/m³ are <0.05 / 0.05–<0.10 / 0.10–<0.20 / 0.20–<0.30 / ≥0.30. Calibrated CO thresholds in ppm are ≤5 / >5–10 / >10–15 / >15–20 / >20. If calibrated CO is unavailable, the relative signal divided by its startup baseline uses <1.25 / 1.25–<1.5 / 1.5–<1.75 / 1.75–<2 / ≥2; these relative cutoffs can be changed in `secrets.h`. Dust, CO and relative thresholds are project-specific heuristics, not regulatory categories. The Sharp sensor does not distinguish PM2.5, and an uncalibrated relative CO signal is not ppm. This project indicator is not an official AQI or a CO safety alarm.
 
 Readiness requires a valid ENS160 output after three minutes from boot, a completed calibrated MQ-7 measurement, and a valid dust reading. The ENS160 may need longer after initial startup, and this elapsed-time check does not read its internal validity flag. A sensor fault or missing input keeps the air score unavailable rather than showing green.
 
@@ -580,8 +586,8 @@ covered.
 ## Related files
 
 - `AirQualityOutdoor_ESP32_Blynk.ino` — current firmware.
-- `aq_dashboard.py` — Windows dashboard v2.20 with strict Blynk + live-data connection health.
-- `coherent_telemetry.py` and `telemetry_capture.py` — dashboard telemetry decoding and CSV capture.
+- `aq_dashboard.py` — Windows dashboard v2.21 with strict Blynk + live-data connection health.
+- `coherent_telemetry.py`, `telemetry_capture.py`, and `led_indicator.py` — dashboard telemetry decoding, CSV capture and LED display.
 - `V55Handler.h` and `V66Handler.h` — firmware command handlers.
 - `BLYNK_LIB/` — only the two modified Blynk library files.
 - `ESP32_CORE_PATCH/3.3.12/` — targeted ESP32-only WiFi status patch.
