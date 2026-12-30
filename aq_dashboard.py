@@ -206,6 +206,7 @@
 import math
 from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS
 from led_indicator import led_states
+from graph_tools import darken_hex, gap_indexes, zoom_limits
 from telemetry_capture import CsvCapture
 import os
 import re
@@ -231,6 +232,7 @@ import tkinter as tk
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+from matplotlib.backend_bases import MouseEvent
 import matplotlib.dates as mdates
 import tkintermapview
 from PIL import Image, ImageTk
@@ -989,7 +991,7 @@ def wifi_color_for(quality):
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-DASHBOARD_VERSION = "2.26"
+DASHBOARD_VERSION = "2.28"
 
 app = ctk.CTk()
 app.title(f"Outdoor Air Quality Station — ESP32 Dashboard v{DASHBOARD_VERSION}")
@@ -1258,6 +1260,9 @@ HISTORY_LABELS = {"1": "1h", "3": "3h", "24": "24h", "48": "48h", "168": "168h (
 def _on_history_change(_choice_label):
     hours = next(h for h, lbl in HISTORY_LABELS.items() if lbl == _choice_label)
     history_var.set(hours)
+    _graph_zoom_views.clear()
+    _graph_default_views.clear()
+    _redraw_graph_from_cache()
     trigger_graph_refresh()
 
 
@@ -1704,6 +1709,10 @@ _live_graph_points = {
 _last_live_graph_sample = 0.0
 _graph_source_note = "waiting for data"
 _graph_hover_items = {}
+_graph_last_pointer = None
+# Keys are stable Matplotlib axes; preserve independent zoom across redraws.
+_graph_zoom_views = {}
+_graph_default_views = {}
 
 
 def trigger_graph_refresh():
@@ -1802,7 +1811,26 @@ def _redraw_graph_from_cache():
     _apply_graph_data(results, hours, _graph_source_note)
 
 
+def _format_graph_time_axis(ax):
+    span_seconds = abs(ax.get_xlim()[1] - ax.get_xlim()[0]) * 86400
+    if span_seconds <= 600:
+        fmt_str = "%H:%M:%S"
+    elif span_seconds < 86400:
+        fmt_str = "%H:%M"
+    elif span_seconds < 31 * 86400:
+        fmt_str = "%d %H:%M"
+    else:
+        fmt_str = "%d/%m"
+    ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt_str))
+    for label in ax.get_xticklabels():
+        label.set_rotation(25)
+
+
 def _apply_graph_data(results, hours, source_note=""):
+    # A slow response for a previous selection must not restore its time range.
+    if int(history_var.get()) != hours:
+        trigger_graph_refresh()
+        return
     _graph_hover_items.clear()
     for idx, (name, points) in enumerate(results):
         ax = axes.flat[idx]
@@ -1810,57 +1838,118 @@ def _apply_graph_data(results, hours, source_note=""):
         _style_axis(ax)
         if points:
             xs = [p[0] for p in points]
-            ys = [p[1] for p in points]
-            ax.plot(xs, ys, color=GRAPH_COLORS[idx % len(GRAPH_COLORS)],
-                    linewidth=1.4, marker="o", markersize=2)
+            ys = np.asarray([p[1] for p in points], dtype=float)
+            xnums = np.asarray(mdates.date2num(xs))
+            gaps = set(gap_indexes(points))
+            solid_x, solid_y, missing_x, missing_y = [], [], [], []
+            for i, (x, y) in enumerate(zip(xnums, ys)):
+                if i in gaps:
+                    solid_x.append(float("nan")); solid_y.append(float("nan"))
+                    missing_x.extend((xnums[i - 1], x, float("nan")))
+                    missing_y.extend((ys[i - 1], y, float("nan")))
+                solid_x.append(x); solid_y.append(y)
+            color = GRAPH_COLORS[idx % len(GRAPH_COLORS)]
+            ax.xaxis_date()
+            ax.plot(solid_x, solid_y, color=color, linewidth=1.4,
+                    marker="o", markersize=2)
+            if missing_x:
+                ax.plot(missing_x, missing_y, color=darken_hex(color),
+                        linestyle=":", linewidth=1.4)
             ax.set_title(f"{name} — {hours}h", fontsize=11, fontweight="bold")
-            span = xs[-1] - xs[0] if len(xs) > 1 else timedelta(hours=1)
-            if span.total_seconds() < 86400:
-                fmt_str = "%H:%M"
-            elif span.days < 31:
-                fmt_str = "%d %H:%M"
-            else:
-                fmt_str = "%d/%m"
-            ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt_str))
-            for label in ax.get_xticklabels():
-                label.set_rotation(25)
+            # Record the current data's full auto view before applying any zoom.
+            _graph_default_views[ax] = (ax.get_xlim(), ax.get_ylim())
+            if ax in _graph_zoom_views:
+                ax.set_xlim(_graph_zoom_views[ax][0])
+                ax.set_ylim(_graph_zoom_views[ax][1])
+            _format_graph_time_axis(ax)
             annotation = ax.annotate("", xy=(0, 0), xytext=(12, 12),
                 textcoords="offset points", color=TXT_MAIN, fontsize=9,
                 bbox=dict(boxstyle="round,pad=0.4", fc=CARD, ec=BORDER, alpha=0.97),
                 arrowprops=dict(arrowstyle="->", color=TXT_SUB), zorder=10)
             annotation.set_visible(False)
-            _graph_hover_items[ax] = (name, xs, np.asarray(mdates.date2num(xs)),
-                                      np.asarray(ys, dtype=float), annotation)
+            selected_marker = ax.scatter([], [], s=65, facecolors=color,
+                edgecolors=TXT_MAIN, linewidths=1.2, zorder=11, visible=False)
+            _graph_hover_items[ax] = (name, xs, xnums, ys, annotation, selected_marker)
         else:
+            _graph_default_views.pop(ax, None)
+            _graph_zoom_views.pop(ax, None)
             ax.set_title(f"{name} — no data", fontsize=11, fontweight="bold")
             ax.text(0.5, 0.5, "No history yet", ha="center", va="center",
                     color=TXT_DIM, transform=ax.transAxes)
     fig.tight_layout(pad=2.4)
     graph_canvas.draw()
+    # The automatic graph refresh recreates artists. Restore the annotation
+    # under the stationary pointer using the newly drawn axes geometry.
+    if _graph_last_pointer is not None:
+        _graph_hover(MouseEvent("motion_notify_event", graph_canvas, *_graph_last_pointer))
     suffix = f" — {source_note}" if source_note else ""
     label_graph_status.configure(
         text=f"Updated {datetime.now().strftime('%H:%M:%S')}{suffix}",
         text_color=TXT_DIM)
 
 
+def _graph_scroll_zoom(event):
+    ax = event.inaxes
+    if ax not in _graph_default_views or event.xdata is None or event.ydata is None:
+        return
+    step = getattr(event, "step", 0) or (1 if event.button == "up" else -1)
+    factor = 0.8 ** max(-8, min(8, step))
+    full_x, full_y = _graph_default_views[ax]
+    xlim = zoom_limits(ax.get_xlim(), event.xdata, factor, full_x, 1 / 86400)
+    min_y_span = max(abs(full_y[1] - full_y[0]) * 1e-6, 1e-9)
+    ylim = zoom_limits(ax.get_ylim(), event.ydata, factor, full_y, min_y_span)
+    ax.set_xlim(xlim); ax.set_ylim(ylim)
+    _graph_zoom_views[ax] = (xlim, ylim)
+    _format_graph_time_axis(ax)
+    graph_canvas.draw_idle()
+
+
+def _graph_double_click(event):
+    ax = event.inaxes
+    if not event.dblclick or event.button != 1 or ax not in _graph_default_views:
+        return
+    _graph_zoom_views.pop(ax, None)
+    ax.set_xlim(_graph_default_views[ax][0])
+    ax.set_ylim(_graph_default_views[ax][1])
+    _format_graph_time_axis(ax)
+    graph_canvas.draw_idle()
+
+
+def _stop_page_wheel_over_graph(event):
+    # Matplotlib's earlier root binding processes the wheel first; stop the
+    # scrollable page's bind_all handler from also moving the dashboard.
+    if app.winfo_containing(event.x_root, event.y_root) is graph_canvas.get_tk_widget():
+        return "break"
+
+
 def _graph_hover(event):
-    """Show the nearest sample in time while the pointer is over a plot."""
+    """Highlight the nearest visible sample in screen space, including spikes."""
+    global _graph_last_pointer
+    _graph_last_pointer = ((event.x, event.y) if event.inaxes in _graph_hover_items
+                           and event.x is not None and event.y is not None else None)
     changed = False
-    for ax, (name, times, xnums, values, annotation) in _graph_hover_items.items():
+    for ax, (name, times, xnums, values, annotation, selected_marker) in _graph_hover_items.items():
         index = None
         if event.inaxes is ax and event.x is not None and event.y is not None:
             pixels = ax.transData.transform(np.column_stack((xnums, values)))
-            # A graph may contain sparse samples: choose the nearest time
-            # across its full height, not only when the cursor hits a marker.
-            index = int(np.argmin(np.abs(pixels[:, 0] - event.x)))
+            # Restrict selection to visible points; then compare both screen
+            # coordinates so overlapping timestamps can select spike tips.
+            visible = ((pixels[:, 0] >= ax.bbox.x0) & (pixels[:, 0] <= ax.bbox.x1) &
+                       (pixels[:, 1] >= ax.bbox.y0) & (pixels[:, 1] <= ax.bbox.y1))
+            indices = np.flatnonzero(visible)
+            if len(indices):
+                distance = np.hypot(pixels[indices, 0] - event.x,
+                                    pixels[indices, 1] - event.y)
+                index = int(indices[np.argmin(distance)])
         if index is None:
-            if annotation.get_visible():
+            if annotation.get_visible() or selected_marker.get_visible():
                 annotation.set_visible(False)
+                selected_marker.set_visible(False)
                 changed = True
             continue
         value_text = f"{values[index]:.4f}".rstrip("0").rstrip(".")
         text = f"{name}\n{times[index]:%Y-%m-%d %H:%M:%S}\n{value_text}"
-        if not annotation.get_visible() or annotation.get_text() != text:
+        if not annotation.get_visible() or annotation.get_text() != text or annotation.xy != (xnums[index], values[index]):
             annotation.xy = (xnums[index], values[index])
             point_x, point_y = ax.transData.transform(annotation.xy)
             right_edge = point_x > ax.bbox.x1 - 150
@@ -1870,12 +1959,17 @@ def _graph_hover(event):
             annotation.set_verticalalignment("top" if top_edge else "bottom")
             annotation.set_text(text)
             annotation.set_visible(True)
+            selected_marker.set_offsets([[xnums[index], values[index]]])
+            selected_marker.set_visible(True)
             changed = True
     if changed:
         graph_canvas.draw_idle()
 
 
 graph_canvas.mpl_connect("motion_notify_event", _graph_hover)
+graph_canvas.mpl_connect("scroll_event", _graph_scroll_zoom)
+graph_canvas.mpl_connect("button_press_event", _graph_double_click)
+app.bind("<MouseWheel>", _stop_page_wheel_over_graph, add="+")
 
 
 # ============================================================

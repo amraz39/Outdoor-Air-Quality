@@ -58,3 +58,4 @@ ESP32_TEST
 simulation/
 diag/
 *.service
+test*.py

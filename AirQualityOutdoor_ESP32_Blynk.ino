@@ -690,7 +690,7 @@ struct Core1TelemetryPair;
 //     requires a fresh unresolved streak of at least two HTTP failures.
 //   - V4 remains 1 second, V61/V62 remain an immutable timestamp pair, normal
 //     802.11b/g/n remains enabled, and Core 1 remains free of network calls.
-#define FIRMWARE_VERSION "3.9.244"
+#define FIRMWARE_VERSION "3.9.245"
 
 // v3.9.198 EARLY SESSION-PATH RECOVERY + FIRST-DISCONNECT OWNERSHIP
 //   - The v3.9.197 trace lost RESPONSE 691 while WiFi, heap and both cores were
@@ -5008,6 +5008,9 @@ uint8_t bmi160ActiveAddr = BMI160_ADDR;  // v3.9.32: runtime address; auto-detec
 // across the heater. Endpoints are learned after the 10k/10k divider scale.
 #define CO_MEAS_TARGET_V   1.40f
 #define CO_CLOSED_LOOP_TOL 0.10f
+#define CO_MEAS_INITIAL_DUTY 64
+#define CO_LEARN_STABLE_MS 5000UL
+#define CO_LEARN_MAX_SAMPLE_GAP_MS 2000UL
 #define CO_CAL_SETTLE_MS   2000UL
 #define CO_CAL_MIN_SPAN_V  1.60f
 #define CO_A1_RANGE_MARGIN_V 0.30f
@@ -5819,6 +5822,10 @@ bool          coIndicatorValid  = false; // true only after a successful CO meas
 float         last_CO_ppm       = SENSOR_UNAVAILABLE;
 volatile float lastCoHeaterV    = 0.0f;
 byte          co_duty           = 255; // closed-loop duty output
+byte          coLearnedMeasureDuty = CO_MEAS_INITIAL_DUTY;
+bool          coLearnedMeasureDutyValid = false;
+unsigned long coHeaterStableSinceMs = 0;
+unsigned long coHeaterStableLastMs = 0;
 bool          coSenseSampleValid = false;
 int           coSenseMv = -1;
 float         coSensorVolts = SENSOR_UNAVAILABLE;
@@ -8354,6 +8361,8 @@ void setHeatDuty(byte duty)
 void startHeaterCalibration()
 {
   coHeaterCalState = 0;
+  coLearnedMeasureDutyValid = false;
+  coHeaterStableSinceMs = coHeaterStableLastMs = 0;
   coA1OffV = coA1OnV = coA1NodeV = SENSOR_UNAVAILABLE;
   co_phase = 2;
   coHeaterCalStartedMs = millis();
@@ -8370,9 +8379,13 @@ void startMeasurementPhase()
     sd.co_phase = co_phase; sd.co_heater_v = SENSOR_UNAVAILABLE;
     xSemaphoreGive(dataMutex);
   }
-  // Start at initial duty guess for 1.4V; closed loop in tickCO() will refine
-  setHeatDuty(64);  // ~25% duty ≈ reasonable starting point for 1.4V target
-  engMsg("CO: measure phase — closed-loop targeting 1.4V heater");
+  // First phase uses the original guess; later phases reuse a stable duty.
+  // Feedback remains active because supply and heater conditions can change.
+  coHeaterStableSinceMs = coHeaterStableLastMs = 0;
+  const byte startingDuty = coLearnedMeasureDutyValid ? coLearnedMeasureDuty : CO_MEAS_INITIAL_DUTY;
+  setHeatDuty(startingDuty);
+  engMsgf("CO: measure phase — target 1.4V, starting duty %u (%s)",
+          (unsigned)startingDuty, coLearnedMeasureDutyValid ? "learned" : "initial");
 }
 
 void startHeatingPhase()
@@ -8450,6 +8463,8 @@ void tickCO()
     if (!isfinite(coA1OffV) || !isfinite(coA1OnV) ||
         coA1OffV > 6.5f || coA1OnV < 0 || span < CO_CAL_MIN_SPAN_V) {
       coHeaterCalState = 3;
+      coLearnedMeasureDutyValid = false;
+      coHeaterStableSinceMs = coHeaterStableLastMs = 0;
       co_phase = 3;
       setHeatDuty(0);
       coIndicatorValid = false;
@@ -8474,6 +8489,8 @@ void tickCO()
     else if (coA1OutsideSinceMs == 0) coA1OutsideSinceMs = millis();
     else if (millis() - coA1OutsideSinceMs >= CO_A1_RANGE_FAULT_MS) {
       coHeaterCalState = 3;
+      coLearnedMeasureDutyValid = false;
+      coHeaterStableSinceMs = coHeaterStableLastMs = 0;
       co_phase = 3;
       setHeatDuty(0);
       coIndicatorValid = false;
@@ -8496,6 +8513,24 @@ void tickCO()
         const int nextDuty = constrain((int)co_duty + (error > 0 ? 1 : -1), 0, 255);
         setHeatDuty((byte)nextDuty);
       }
+      // Learn only during an uninterrupted stretch of valid, in-range feedback
+      // inside the control band. Long gaps and any out-of-band sample reset it.
+      const unsigned long now = millis();
+      const bool stableSample = isfinite(coA1NodeV) && coA1OutsideSinceMs == 0 &&
+          coA1NodeV >= coA1OnV && coA1NodeV <= coA1OffV &&
+          fabsf(error) <= CO_CLOSED_LOOP_TOL;
+      if (!stableSample) {
+        coHeaterStableSinceMs = coHeaterStableLastMs = 0;
+      } else {
+        if (coHeaterStableSinceMs == 0 || coHeaterStableLastMs == 0 ||
+            now - coHeaterStableLastMs > CO_LEARN_MAX_SAMPLE_GAP_MS)
+          coHeaterStableSinceMs = now;
+        coHeaterStableLastMs = now;
+        if (now - coHeaterStableSinceMs >= CO_LEARN_STABLE_MS) {
+          coLearnedMeasureDuty = co_duty;
+          coLearnedMeasureDutyValid = true;
+        }
+      }
     }
   }
   lastCoHeaterV = heater_v;
@@ -8511,6 +8546,8 @@ void tickCO()
   if (elapsed > CO_PHASE_MAX_MS) {
     engMsgf("CO WATCHDOG: phase %d stuck >%lus heater=%.2fV",
             co_phase, CO_PHASE_MAX_MS/1000, heater_v);
+    coLearnedMeasureDutyValid = false;
+    coHeaterStableSinceMs = coHeaterStableLastMs = 0;
     (co_phase == 1) ? startMeasurementPhase() : startHeatingPhase();
     if (dataMutexTake(5) == pdTRUE) {
       sd.co_fault = true; sd.status_flags |= STATUS_CO_FAULT;
