@@ -204,7 +204,7 @@
 # ============================================================
 
 import math
-from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS
+from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS, format_transport_indicator
 from led_indicator import led_states
 from graph_tools import darken_hex, gap_indexes, zoom_limits
 from telemetry_capture import CsvCapture
@@ -262,6 +262,8 @@ WIFI_SSID = _read_secrets_value("WIFI_SSID", quoted=True)
 BLYNK_AUTH = _read_secrets_value("BLYNK_AUTH", quoted=True)
 BLYNK_SERVER = _read_secrets_value("BLYNK_SERVER", quoted=True)
 BLYNK_PORT = _read_secrets_value("BLYNK_PORT", quoted=False)
+BLYNK_REMOTE_HOST = _read_secrets_value("BLYNK_REMOTE_HOST", quoted=True)
+BLYNK_REMOTE_PORT = _read_secrets_value("BLYNK_REMOTE_PORT", quoted=False)
 
 # ============================================================
 # CONFIGURATION
@@ -899,8 +901,15 @@ def _session():
     return session
 
 
+def _read_base_url(pin):
+    """Use authenticated TLS for coherent telemetry; other pins stay local."""
+    if int(pin) in (61, 62):
+        return f"https://{BLYNK_REMOTE_HOST}:{BLYNK_REMOTE_PORT}"
+    return f"http://{BLYNK_SERVER}:{BLYNK_PORT}"
+
+
 def read_pin(pin, timeout=HTTP_TIMEOUT_S):
-    url = f"http://{BLYNK_SERVER}:{BLYNK_PORT}/{BLYNK_AUTH}/get/V{pin}"
+    url = f"{_read_base_url(pin)}/{BLYNK_AUTH}/get/V{pin}"
     try:
         r = _session().get(url, timeout=timeout)
         if r.status_code != 200:
@@ -929,7 +938,7 @@ def write_pin(pin, value):
 
 def fetch_coherent_history(pin, hours):
     """Fetch graph history from the same V61/V62 records as the tiles."""
-    url = f"http://{BLYNK_SERVER}:{BLYNK_PORT}/{BLYNK_AUTH}/data/V{pin}"
+    url = f"{_read_base_url(pin)}/{BLYNK_AUTH}/data/V{pin}"
     try:
         response = _session().get(url, timeout=15)
         if response.status_code != 200:
@@ -991,7 +1000,7 @@ def wifi_color_for(quality):
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-DASHBOARD_VERSION = "2.28"
+DASHBOARD_VERSION = "2.30"
 
 app = ctk.CTk()
 app.title(f"Outdoor Air Quality Station — ESP32 Dashboard v{DASHBOARD_VERSION}")
@@ -1026,7 +1035,9 @@ for led_dot in (led_dot_red, led_dot_orange, led_dot_green):
 
 label_status = ctk.CTkLabel(status_wrap, text="⬤  OFFLINE", font=FONT_SECTION,
                              text_color=RED)
-label_status.pack(side="left", padx=(0, 16))
+label_status.pack(side="left", padx=(0, 8))
+label_transport = ctk.CTkLabel(status_wrap, text="", font=FONT_LABEL, text_color=TXT_DIM)
+label_transport.pack(side="left", padx=(0, 16))
 
 label_wifi = ctk.CTkLabel(status_wrap, text="📶  WiFi: —", font=FONT_LABEL,
                            text_color=TXT_DIM)
@@ -2321,6 +2332,8 @@ def _as_float(values, key):
 
 
 _device_connected = False
+_last_transport_mode = None
+_last_transport_at = 0.0
 _server_link_state = None
 _last_values = {}
 _health_status = {}
@@ -2543,6 +2556,14 @@ def _apply_message_pair(values):
     _displayed_message_pair_key = key61
 
 
+def _refresh_transport_indicator():
+    fresh = bool(_device_connected and _last_transport_at and
+                 time.monotonic() - _last_transport_at <= COHERENT_DISPLAY_TIMEOUT_S)
+    text = format_transport_indicator(_last_transport_mode, fresh)
+    label_transport.configure(text=text, text_color=(ACCENT if fresh and _last_transport_mode == 1
+                                                    else TXT_SUB if fresh else TXT_DIM))
+
+
 def _apply_connection_status(status):
     """Update connection widgets without inventing a fresh-data timestamp."""
     global _device_connected, _server_link_state, _health_status
@@ -2560,6 +2581,7 @@ def _apply_connection_status(status):
         _server_link_state = None
 
     _refresh_health_core()
+    _refresh_transport_indicator()
     if _device_connected:
         label_status.configure(text="⬤  CONNECTED", text_color=GREEN)
         if last_live is not None:
@@ -2647,8 +2669,16 @@ def _expire_coherent_snapshot():
 
 def _apply_coherent_snapshot(snapshot):
     global _coherent_snapshot, _coherent_snapshot_at
+    global _last_transport_mode, _last_transport_at
     _coherent_snapshot = dict(snapshot)
     _coherent_snapshot_at = time.monotonic()
+    reported_transport = snapshot.get("transport_tls")
+    if reported_transport in (0, 1):
+        _last_transport_mode = int(reported_transport)
+        _last_transport_at = _coherent_snapshot_at
+    else:
+        # Old firmware or unknown state must not refresh a previous label.
+        _last_transport_at = 0.0
     _apply_values(_coherent_raw_values)
 
 
@@ -2664,6 +2694,7 @@ def _apply_values(values):
         values["msg_v61"] = values["msg_v62"] = None
     _last_values = values
     _refresh_health_core()
+    _refresh_transport_indicator()
 
     # Connection state is maintained separately. Never infer it from cached
     # virtual-pin values.
@@ -2930,9 +2961,12 @@ def clear_dashboard():
     """Reset all displayed values to 0.0 (numeric) / NaN (text) locally."""
     global _displayed_message_pair_key, _last_values
     global _coherent_snapshot, _coherent_snapshot_at, _coherent_raw_values
+    global _last_transport_at
     _coherent_snapshot, _coherent_snapshot_at, _coherent_raw_values = {}, 0.0, {}
+    _last_transport_at = 0.0
     _last_values = {}
     _refresh_health_core()
+    _refresh_transport_indicator()
     _pending_message_pair["msg_v61"] = None
     _pending_message_pair["msg_v62"] = None
     _displayed_message_pair_key = None

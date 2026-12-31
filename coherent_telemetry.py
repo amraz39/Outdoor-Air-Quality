@@ -15,11 +15,19 @@ V62_FIELDS = (
     "inav_heading", "status_flags", "rssi", "wifi_qual",
 )
 EXTRA_FIELDS = ("uv_raw_adc", "uv_mv", "dust_raw_adc", "dust_sensor_v",
-                "dust_pulse_on_adc", "dust_pulse_off_adc", "dust_pulse_ms")
+                "dust_pulse_on_adc", "dust_pulse_off_adc", "dust_pulse_ms", "transport_tls")
 V62_EXTRA_FIELDS = ("co_sense_mv", "co_sensor_v", "co_pwm_duty", "co_cal_configured",
                     "co_trend_pct", "co_baseline_raw", "co_reference_ppm", "co_trend_state", "co_relative_index",
                     "co_a1_node_v", "co_a1_off_v", "co_a1_on_v", "led_mode")
 SENSOR_FIELDS = tuple(dict.fromkeys(V61_FIELDS[2:] + V62_FIELDS[2:] + EXTRA_FIELDS + V62_EXTRA_FIELDS + ("dust_pulse_delta",)))
+
+
+def format_transport_indicator(value, fresh):
+    """Display a reported device transport without inventing unknown values."""
+    if value not in (0, 1):
+        return ""
+    label = "TLS" if value == 1 else "TCP"
+    return label if fresh else f"{label} (last known)"
 
 
 def parse_pair(v61, v62):
@@ -58,6 +66,8 @@ def parse_pair(v61, v62):
         for name in ("dust_raw_adc", "co_sense_mv", "dust_pulse_on_adc", "dust_pulse_off_adc"):
             if result.get(name) is not None and result[name] < 0:
                 result[name] = None
+        if result.get("transport_tls") not in (0.0, 1.0):
+            result["transport_tls"] = None
         on, off, at = (result.get("dust_pulse_on_adc"),
                         result.get("dust_pulse_off_adc"), result.get("dust_pulse_ms"))
         result["dust_pulse_delta"] = on - off if on is not None and off is not None and at else None

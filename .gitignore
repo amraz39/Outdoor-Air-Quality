@@ -46,6 +46,7 @@ HOW_TO_*.txt
 *.cddx
 
 # Security keys and local credentials
+certificates/
 secrets.h
 *.pem
 *.key

@@ -1,8 +1,8 @@
 # Outdoor Air Quality Station — ESP32
 
-Current firmware: **v3.9.245**
-Current Windows dashboard: **v2.28** (`aq_dashboard.py`)
-Target board package: **Arduino-ESP32 3.3.12**
+Current firmware: **v3.9.252**
+Current Windows dashboard: **v2.30** (`aq_dashboard.py`)
+Target board package: **Arduino-ESP32 4.0.0**
 Backend: **self-hosted Blynk 0.41.18 / legacy Blynk protocol 0.6.1**
 Primary sketch: `AirQualityOutdoor_ESP32_Blynk.ino`
 
@@ -11,6 +11,59 @@ This project is a dual-core ESP32 outdoor air-quality and navigation station. It
 The current design separates sensor acquisition from networking. Core 0 owns
 all WiFi/lwIP work, Blynk protocol traffic and the independent HTTP record
 stream; Core 1 owns sensors and immutable snapshot production.
+
+## Phone hotspot and secure connection
+
+`secrets.h` contains `HOTSPOT_WIFI_SSID`, `HOTSPOT_WIFI_PASS`,
+`BLYNK_REMOTE_HOST` and `BLYNK_REMOTE_PORT` for the intended mobile setup.
+The local `certificates/` directory contains the public ISRG Root X1 and X2 CAs; it
+is ignored by Git and must be provided on each build machine. Keep private
+keys out of the project.
+
+Firmware v3.9.252 tries the configured hotspot first and falls back to the home
+network. While connected at home, it checks for the hotspot every 5 seconds;
+an absent hotspot is checked again after 5 seconds; authentication or other
+connection failures use a 30-second scan cooldown. After a
+hotspot disconnect, the device waits 3 seconds for recovery before trying home.
+Home Wi-Fi also starts time synchronization asynchronously to reduce handover delay. The hotspot
+must provide internet access for time synchronization and the Blynk server.
+
+On the hotspot, the ordinary virtual pins and the V61/V62 pair share one
+certificate-verified Blynk TLS connection. This avoids a second TLS session,
+which could not allocate a large enough contiguous block on the device. The
+bridge listens only on loopback and uses `WiFiClientSecure` with the public CAs
+compiled from `certificates/blynk_root_ca.h`. At home, the original separate
+local Blynk and coherent HTTP connections remain in use.
+
+The hotspot sends V61 and V62 as two paced Blynk writes from the same immutable
+snapshot, preserving their common timestamp. They are separate server writes,
+not an atomic commit; the dashboard only displays matching timestamp pairs.
+If a connection drops between writes, the dashboard waits for a later matching
+pair. This path requires field testing for sustained load and server behavior.
+Set `HOTSPOT_TLS_DIAGNOSTICS` in `secrets.h` to `true` for detailed TCP, TLS,
+UTC clock, DNS and memory diagnostics, or `false` for concise success and failure messages.
+Credentials are not logged by these diagnostics; legacy Blynk packet dumps
+are disabled because they can expose the token. There is no insecure hotspot
+fallback. On the hotspot, Blynk login waits until its upstream TLS handshake is
+verified so TLS setup does not consume the Blynk login timeout. If time synchronization fails for 30
+seconds, the firmware falls back to home Wi-Fi. Placeholder hotspot credentials
+are ignored. This new connection path still requires a real-device field test.
+
+Dashboard v2.29 reads V61 and V62 live data and history through HTTPS using
+`BLYNK_REMOTE_HOST` and `BLYNK_REMOTE_PORT` from `secrets.h`; certificate and
+hostname validation use the Requests trust store. Other virtual pins continue
+to use the local HTTP endpoint. There is no HTTP fallback for V61/V62, so the
+configured HTTPS hostname must be reachable and trusted from the dashboard.
+The ESP32 uses the independent coherent HTTP upload at home; on the hotspot,
+V61/V62 share the verified Blynk TLS connection.
+
+The V61 snapshot appends the ESP32 Blynk transport state: `0` for local TCP,
+`1` for certificate-verified hotspot TLS, and `-1` when unknown. Dashboard
+v2.30 shows TCP or TLS next to the connection status from a matching, advancing
+V61/V62 pair. After 18 seconds without a new pair, or while offline, it retains
+the last reported label marked “last known”. Older firmware records remain
+readable and do not invent a transport state. This is the ESP32-to-server link;
+the dashboard independently uses HTTPS for its V61/V62 reads.
 
 ## Current status
 
@@ -50,16 +103,16 @@ The important behavior is:
 - Core 1 owns sensor initialization, sensor sampling, GPS parsing, IMU/INAV processing and immutable snapshot production. Core 1 never opens or drives a TCP socket.
 - The persistent Blynk TCP connection carries login, inbound commands,
   PING/PONG and paced application `virtualWrite()` traffic.
-- V4, dashboard and diagnostic pins use the bounded Blynk transmit queue;
-  V61/V62 use `PUT /{token}/telemetry/coherent` on an independent persistent HTTP
-  connection.
+- V4, dashboard and diagnostic pins use the bounded Blynk transmit queue.
+  At home, V61/V62 use `PUT /{token}/telemetry/coherent` on an independent
+  HTTP connection. On the hotspot they use the same verified TLS Blynk session.
 - Ordinary virtual pins retain the bounded 64-slot coalescing queue. Stale
   same-pin values are replaced before paced delivery through Blynk.
 - V4 remains a small non-repeating value generated every second and receives
   first priority in the Blynk transmit queue.
-- V61 and V62 are produced from one immutable Core-1 snapshot, committed
-  together by HTTP on a five-second success interval, and retain an identical GPS/device timestamp
-  key.
+- V61 and V62 are produced from one immutable Core-1 snapshot and retain an
+  identical GPS/device timestamp key. At home they are committed together by
+  HTTP; on the hotspot they are sent as two paced Blynk writes every five seconds.
 - Exact tracked Blynk application acknowledgements and protocol PING responses
   provide end-to-end evidence. Either exact request remaining unanswered for
   12 seconds triggers the bounded full-MCU restart.
@@ -90,12 +143,8 @@ WiFi bandwidth: driver/AP default (no forced HT20 or HT40)
 Recovery: exact request timeout at 12 seconds -> controlled MCU restart
 ```
 
-Do not continue speculative WiFi-mode, bandwidth or socket-recovery changes
-while this combination remains the fastest observed recovery. Revisit the core
-only after the final Arduino-ESP32 4.0 release is available. At that point,
-compile and field-test a separate 4.0 candidate without changing the 3.9.229
-recovery policy, and preserve the 3.3.12 binary as the rollback baseline. This
-keeps any result attributable to the board-package change.
+This is a historical field baseline; current builds target Arduino-ESP32 4.0.0.
+Keep the 3.3.12 binary as a rollback baseline when comparing field behavior.
 
 ## Historical: why v3.9.214 changed the quiet-recovery policy
 
@@ -185,10 +234,12 @@ failure can be measured without growing the TCP backlog.
 
 ### Outbound coherent telemetry HTTP stream
 
-Core 1 seals V61/V62 from the same immutable snapshot. Core 0 sends the pair on
-the independent persistent HTTP connection at a five-second interval after successful sends. This stream also
-provides independent evidence about whether a failure is Blynk-only or affects
-the wider ESP32 TCP transmit path.
+Core 1 seals V61/V62 from the same immutable snapshot. At home Core 0 sends the
+pair on the independent persistent HTTP connection at a five-second interval
+after successful sends. This stream also provides independent evidence about
+whether a failure is Blynk-only or affects the wider ESP32 TCP transmit path.
+On the hotspot the separate HTTP connection is not opened; the pair is sent
+through the verified Blynk TLS session instead, as described above.
 
 ```http
 PUT /<token>/telemetry/coherent HTTP/1.1
@@ -256,20 +307,21 @@ C:\Users\<user>\Documents\Arduino\libraries\Blynk\src\Blynk\BlynkProtocol.h
 
 ## Arduino-ESP32 requirements
 
-Use Arduino-ESP32 **3.3.12** with:
+Use Arduino-ESP32 **4.0.0** with:
 
 - board: ESP32 Dev Module or the matching classic ESP32 target;
 - flash mode: QIO at 40 MHz (the setting retained for the v3.9.229 baseline);
 - Arduino loop: Core 0;
 - Arduino events: Core 0;
-- WiFi/lwIP task affinity: Core 0, as supplied by the selected 3.3.12 configuration;
-- partition large enough for the approximately 1.06 MB application.
+- WiFi/lwIP task affinity: Core 0;
+- partition large enough for the approximately 1.25 MB application; the default
+  1,310,720-byte application partition was used for the 4.0.0 build.
 
-The v3.9.229 application targets the classic ESP32 with QIO/40 MHz flash,
+The historical v3.9.229 application targeted the classic ESP32 with QIO/40 MHz flash,
 Core-0 Arduino loop and Core-0 Arduino events. Rebuilding with another board
 package, flash mode or frequency produces a different binary and must be
-treated as a separate test build. Keep the known 3.3.12 binary before testing
-the final Arduino-ESP32 4.0 release.
+treated as a separate test build. The 3.3.12 binary can be kept as a historical
+rollback baseline.
 
 `ESP32_CORE_PATCH/3.3.12/libraries/WiFi/src/STA.cpp` contains the single targeted Arduino-ESP32 patch retained by this project: authentication-expiry events set `WL_CONNECTION_LOST`. It affects ESP32 Core 3.3.12 only and has no effect on ESP8266. Back up the installed core file before applying it.
 
@@ -277,7 +329,7 @@ the final Arduino-ESP32 4.0 release.
 
 | Component | Purpose |
 |---|---|
-| Arduino-ESP32 3.3.12 | ESP32, FreeRTOS, WiFi/lwIP, ADC, UART, LEDC and ESP-IDF 5.x drivers |
+| Arduino-ESP32 4.0.0 | ESP32, FreeRTOS, WiFi/lwIP, ADC, UART, LEDC and ESP-IDF drivers |
 | Blynk 0.6.1 plus the two project patches | Local-server protocol and transport health evidence |
 | TinyGPS++ | ATGM336H NMEA parsing |
 | ScioSense ENS160 | TVOC, eCO2 and AQI |

@@ -690,7 +690,7 @@ struct Core1TelemetryPair;
 //     requires a fresh unresolved streak of at least two HTTP failures.
 //   - V4 remains 1 second, V61/V62 remain an immutable timestamp pair, normal
 //     802.11b/g/n remains enabled, and Core 1 remains free of network calls.
-#define FIRMWARE_VERSION "3.9.245"
+#define FIRMWARE_VERSION "3.9.252"
 
 // v3.9.198 EARLY SESSION-PATH RECOVERY + FIRST-DISCONNECT OWNERSHIP
 //   - The v3.9.197 trace lost RESPONSE 691 while WiFi, heap and both cores were
@@ -2731,13 +2731,8 @@ static void blynkPurgeClosedSessionPcbs(const char *source);
   #define BLYNK_PRINT Serial
 #endif
 
-// v3.9.113: enable the stock Blynk v0.6.1 protocol diagnostics for this
-// heartbeat investigation.  This is deliberately library-side diagnostic
-// output, not a second heartbeat implementation.  In particular, when the
-// library prints "Heartbeat timeout" with BLYNK_DEBUG enabled it also reports
-// its internal timing values, allowing us to compare the actual lastActivityIn
-// timestamp against BLYNK_HEARTBEAT + 3*BLYNK_TIMEOUT_MS.
-#define BLYNK_DEBUG
+// The legacy library's BLYNK_DEBUG packet dumps include the authentication
+// token, so leave them disabled. Sketch-level connection diagnostics remain.
 
 // v3.9.22: one master switch for verbose serial diagnostics.
 // true  = deep network/Core-1/Blynk diagnostics enabled.
@@ -2781,6 +2776,7 @@ static void blynkPurgeClosedSessionPcbs(const char *source);
 #include <lwip/priv/tcp_priv.h>
 #include <errno.h>
 #include <string.h>
+#include "HotspotTlsBridge.h"
 
 // v3.7 reliability fix: Blynk v0.6.1's stock ESP32 transport calls
 // WiFiClient::connect() without an explicit connection timeout. On this
@@ -5098,7 +5094,7 @@ struct Core1TelemetryPair {
   uint32_t sequence;
   uint32_t deviceMs;
   long gpsUnix;
-  char v61[256];
+  char v61[264];
   char v62[320];
 };
 
@@ -5106,6 +5102,7 @@ struct Core0ConnectionSnapshot {
   int32_t rssi;
   uint8_t wifiQuality;
   bool wifiConnected;
+  int8_t transportTls; // -1 unknown, 0 local TCP, 1 verified TLS
 };
 
 QueueHandle_t telemetryPairQueue = NULL;       // Core 1 producer -> Core 0 network owner
@@ -5322,6 +5319,7 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
   if (telemetryPairQueue == NULL) return;
 
   Core0ConnectionSnapshot connection = {};
+  connection.transportTls = -1;
   if (connectionSnapshotQueue != NULL) {
     (void)xQueuePeek(connectionSnapshotQueue, &connection, 0);
   }
@@ -5335,7 +5333,7 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
   else                          flags &= ~STATUS_WIFI_OK;
 
   const int v61Length = snprintf(pair.v61, sizeof(pair.v61),
-           "%ld,%lu,%.7f,%.7f,%.1f,%.2f,%d,%.2f,%.1f,%.2f,%u,%d,%d,%.1f,%.0f,%.1f,%.2f,%.1f,%.3f,%d,%lu,%d,%.3f,%d,%d,%lu",
+           "%ld,%lu,%.7f,%.7f,%.1f,%.2f,%d,%.2f,%.1f,%.2f,%u,%d,%d,%.1f,%.0f,%.1f,%.2f,%.1f,%.3f,%d,%lu,%d,%.3f,%d,%d,%lu,%d",
            pair.gpsUnix, (unsigned long)pair.deviceMs,
            snapshot.lat, snapshot.lng,
            snapshot.sats, snapshot.hdop, snapshot.gps_fix ? 1 : 0,
@@ -5346,7 +5344,7 @@ static void core1PublishTelemetryPair(const SensorData& snapshot)
            snapshot.uv_raw_adc, (unsigned long)snapshot.uv_mv,
            snapshot.dust_raw_adc, snapshot.dust_sensor_v,
            snapshot.dust_pulse_on_adc, snapshot.dust_pulse_off_adc,
-           (unsigned long)snapshot.dust_pulse_ms);
+           (unsigned long)snapshot.dust_pulse_ms, (int)connection.transportTls);
 
   const int v62Length = snprintf(pair.v62, sizeof(pair.v62),
            "%ld,%lu,%.2f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%.7f,%.7f,%.1f,%.2f,%.1f,%lu,%ld,%u,%d,%.3f,%d,%d,%.2f,%.1f,%.7f,%d,%.3f,%.3f,%.3f,%.3f,%d",
@@ -5494,7 +5492,8 @@ static bool telemetryNetworkBuildRequest(const Core1TelemetryPair& pair)
       "Content-Type: application/json\r\n"
       "Content-Length: %u\r\n"
       "Connection: keep-alive\r\n\r\n",
-      BLYNK_AUTH, BLYNK_SERVER, (unsigned)BLYNK_PORT,
+      BLYNK_AUTH, wifiCurrentHotspot ? BLYNK_REMOTE_HOST : BLYNK_SERVER,
+      (unsigned)(wifiCurrentHotspot ? BLYNK_REMOTE_PORT : BLYNK_PORT),
       (unsigned)telemetryNet.bodyLength);
   if (headerLength <= 0 ||
       (size_t)headerLength + telemetryNet.bodyLength >=
@@ -5601,7 +5600,7 @@ static bool telemetryNetworkSocketUsable()
 static bool telemetryNetworkStartConnect(uint32_t now)
 {
   IPAddress ip;
-  if (!ip.fromString(BLYNK_SERVER)) return false;
+  if (!ip.fromString(telemetryEndpointHost())) return false;
 
   const int sock = lwip_socket(AF_INET, SOCK_STREAM, 0);
   if (sock < 0) return false;
@@ -5613,7 +5612,7 @@ static bool telemetryNetworkStartConnect(uint32_t now)
 
   struct sockaddr_in address = {};
   address.sin_family = AF_INET;
-  address.sin_port = htons(BLYNK_PORT);
+  address.sin_port = htons(telemetryEndpointPort());
   address.sin_addr.s_addr = (uint32_t)ip;
 
   telemetryNet.sock = sock;
@@ -5645,6 +5644,15 @@ static void telemetryNetworkService()
   const uint32_t now = millis();
   telemetryHttpOwnerCore = (int8_t)xPortGetCoreID();
 
+  // On the hotspot V61/V62 share the already verified Blynk TLS session.
+  // Never start the second TLS/HTTP connection there: the classic ESP32
+  // cannot reliably allocate both TLS sessions at the same time.
+  if (wifiCurrentHotspot) {
+    if (telemetryNet.sock >= 0) telemetryNetworkCloseSocket();
+    telemetryNet.state = TELEMETRY_NET_IDLE;
+    telemetryNetworkPublishState();
+    return;
+  }
   if (WiFi.status() != WL_CONNECTED) {
     telemetryNetworkCloseSocket();
     telemetryNet.state = TELEMETRY_NET_IDLE;
@@ -6548,6 +6556,11 @@ static void core0PublishConnectionSnapshot(bool force)
 
   Core0ConnectionSnapshot connection = {};
   connection.wifiConnected = (WiFi.status() == WL_CONNECTED);
+  connection.transportTls = -1;
+  if (connection.wifiConnected && Blynk.connected()) {
+    if (!wifiCurrentHotspot) connection.transportTls = 0;
+    else if (hotspotBlynkTlsReady) connection.transportTls = 1;
+  }
   connection.rssi = connection.wifiConnected ? WiFi.RSSI() : 0;
   connection.wifiQuality = connection.wifiConnected
                          ? rssiToQuality(connection.rssi) : 0;
@@ -6805,6 +6818,9 @@ static unsigned long blynkCoherentPairDeviceMs = 0;
 static long blynkCoherentPairGpsTs = 0;
 static uint32_t blynkCoherentPairSequence = 0;
 static uint32_t blynkLastAcceptedTelemetrySequence = 0;
+// Full immutable pair for the hotspot publisher. Queue entries only identify
+// the two virtual pins; payloads are not truncated by the generic queue.
+static Core1TelemetryPair hotspotCoherentPair = {};
 
 // v3.9.223: V66 enables a deliberately small correlation probe only for a
 // bounded field test. This state is owned by Core 0, where Blynk.run(), its
@@ -7427,7 +7443,7 @@ static void blynkStockProtocolReset()
   Blynk.disconnect();
   blynkPurgeClosedSessionPcbs("protocol-reset");
   delay(5);
-  Blynk.config(BLYNK_AUTH, BLYNK_SERVER, BLYNK_PORT);
+  Blynk.config(BLYNK_AUTH, blynkEndpointHost(), blynkEndpointPort());
   blynkConfigured = true;
   // Blynk v0.6.1: timeout=0 performs conn.disconnect()+state=CONNECTING
   // but skips the potentially blocking while(run()) loop.
@@ -7515,7 +7531,12 @@ static void blynkTxService()
       blynkTxLastSend = now;
 
       const uint8_t txVPin = blynkTxQueue[i].vpin;
-      const uint16_t txLen = (uint16_t)strlen(blynkTxQueue[i].value);
+      const bool hotspotPair = wifiCurrentHotspot && blynkCoherentPairActive &&
+          (txVPin == V61 || txVPin == V62);
+      const char *txValue = hotspotPair ?
+          (txVPin == V61 ? hotspotCoherentPair.v61 : hotspotCoherentPair.v62) :
+          blynkTxQueue[i].value;
+      const uint16_t txLen = (uint16_t)strlen(txValue);
       const uint16_t pendingBefore = blynkTxPendingCount();
       const unsigned long txStart = millis();
       blynkTxCallCount++;
@@ -7536,7 +7557,10 @@ static void blynkTxService()
       if (blynkSequenceHoleApplicationCanary) {
         Blynk.forceNextApplicationAck();
       }
-      Blynk.virtualWrite(txVPin, blynkTxQueue[i].value);
+      if (hotspotPair)
+        Blynk.virtualWriteBinary(txVPin, txValue, txLen);
+      else
+        Blynk.virtualWrite(txVPin, txValue);
       const unsigned long txElapsed = millis() - txStart;
       if (txVPin == V61) {
         const unsigned long endNow = millis();
@@ -10339,8 +10363,11 @@ void blynkQueueCoherentSnapshot(const Core1TelemetryPair& pair)
 
   // Queue both halves as one immutable pair. If the second insertion ever
   // fails, abandon the first half too; never expose a mismatched pair.
-  const bool queuedA = blynkTxQueueValue(V61, pair.v61);
-  const bool queuedB = blynkTxQueueValue(V62, pair.v62);
+  // Keep the entire sealed payload outside the 256-byte generic queue.
+  // Binary virtual writes avoid the library's 128-byte formatting buffer.
+  if (wifiCurrentHotspot) hotspotCoherentPair = pair;
+  const bool queuedA = blynkTxQueueValue(V61, wifiCurrentHotspot ? "" : pair.v61);
+  const bool queuedB = blynkTxQueueValue(V62, wifiCurrentHotspot ? "" : pair.v62);
   if (queuedA && queuedB) {
     blynkCoherentPairActive = true;
     blynkCoherentPairSecondDue = false;
@@ -10492,6 +10519,11 @@ void blynkSendCoherentSnapshot()
   perfRecordMax(perfMaxSlowSendMs,
                 (uint32_t)((micros() - perfSnapStartUs) / 1000UL));
   core1StageEnd();
+}
+
+void blynkSendHotspotCoherentSnapshot()
+{
+  if (wifiCurrentHotspot) blynkSendCoherentSnapshot();
 }
 
 void blynkSendSlow()
@@ -10797,12 +10829,36 @@ static unsigned long wifiUnexpectedObservationLastLogMs = 0;
 #define WIFI_FAST_REAUTH_MAX_ATTEMPTS 6U
 #define WIFI_STA_INACTIVE_TIME_S 10U
 #define WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT_ID 16U
+#define WIFI_REASON_NO_AP_FOUND_ID 201U
 static uint8_t wifiFastReauthAttempts = 0;
 static unsigned long wifiFastReauthNextMillis = 0;
 static bool wifiFastReauthScheduled = false;
 static uint8_t wifiLastGoodBssid[6] = {};
 static uint8_t wifiLastGoodChannel = 0;
 static bool wifiLastGoodApValid = false;
+
+// Both hotspot transports use certificate-verified TLS. The local home
+// network retains its original transport and recovery behavior.
+#define HOTSPOT_SECURE_TRANSPORT_READY 1
+#define HOTSPOT_SCAN_INTERVAL_MS 5000UL
+#define HOTSPOT_RETRY_COOLDOWN_MS 30000UL
+#define HOTSPOT_ASSOC_TIMEOUT_MS 8000UL
+#define HOTSPOT_LOSS_OBSERVATION_MS 3000UL
+static bool wifiAttemptHotspot = false;
+static bool wifiNextHotspot = true;
+static bool wifiLastGoodApWasHotspot = false;
+static bool wifiHotspotScanInProgress = false;
+static uint32_t wifiNextHotspotScanMs = 0;
+
+static bool wifiHotspotConfigured() {
+#if HOTSPOT_SECURE_TRANSPORT_READY
+  return HOTSPOT_WIFI_SSID[0] && HOTSPOT_WIFI_PASS[0] &&
+      strcmp(HOTSPOT_WIFI_SSID, "hotspot_wifi") != 0 &&
+      strcmp(HOTSPOT_WIFI_PASS, "hotspot_passwd") != 0;
+#else
+  return false;
+#endif
+}
 volatile uint32_t wifiLastEventId = 0;
 volatile uint32_t wifiLastEventMs = 0;
 volatile uint8_t wifiLastEventReason = 0;
@@ -11371,9 +11427,16 @@ static bool blynkSharedPathRecoveryService(uint32_t now)
 
 void wifiStartConnect()
 {
+  wifiAttemptHotspot = wifiHotspotConfigured() && wifiNextHotspot;
+  // A shared-path rebuild retries the established network first.
+  if (sharedPathRecoveryState == SHARED_PATH_WAIT_GOT_IP && wifiLastGoodApValid)
+    wifiAttemptHotspot = wifiHotspotConfigured() && wifiLastGoodApWasHotspot;
+  if (wifiAttemptHotspot) hotspotRemoteIp = 0;
+  const char *selectedSsid = wifiAttemptHotspot ? HOTSPOT_WIFI_SSID : WIFI_SSID;
+  const char *selectedPassword = wifiAttemptHotspot ? HOTSPOT_WIFI_PASS : WIFI_PASS;
   ++wifiConnectAttempts;
   DBG_PRINTF("[WiFi] Connecting to %s... attempt=%lu consecutiveFailures=%lu\n",
-             WIFI_SSID, (unsigned long)wifiConnectAttempts,
+             selectedSsid, (unsigned long)wifiConnectAttempts,
              (unsigned long)wifiConsecutiveFailures);
   // v3.9.80: WiFi was explicitly powered off by the preceding intentional
   // teardown. Re-enable STA only after wifiService() has observed the settle
@@ -11431,14 +11494,15 @@ void wifiStartConnect()
   // roaming event into three 20-second failures before a full scan is tried.
   const bool useCachedAp = !sharedPathForceFullScan && wifiLastGoodApValid &&
       wifiSuccessfulConnections > 0 && wifiConsecutiveFailures < 3U &&
+      wifiLastGoodApWasHotspot == wifiAttemptHotspot &&
       wifiOutageInitialDisconnectReason == 0;
   wl_status_t beginStatus;
   if (useCachedAp) {
-    beginStatus = WiFi.begin(WIFI_SSID, WIFI_PASS,
+    beginStatus = WiFi.begin(selectedSsid, selectedPassword,
                              (int32_t)wifiLastGoodChannel,
                              wifiLastGoodBssid, true);
   } else {
-    beginStatus = WiFi.begin(WIFI_SSID, WIFI_PASS);
+    beginStatus = WiFi.begin(selectedSsid, selectedPassword);
   }
   Serial.printf("[WiFi CONNECT POLICY] cachedAP=%d channel=%u beginStatus=%d inactive=%us setResult=%d initialReason=%u latestReason=%u\n",
                 useCachedAp ? 1 : 0, (unsigned)wifiLastGoodChannel,
@@ -11467,6 +11531,31 @@ void wifiStartConnect()
 
 void wifiMarkConnected()
 {
+  // A socket created on the previous network must never be reused after a
+  // handover, especially when the new network requires TLS.
+  telemetryNetworkCloseSocket();
+  telemetryNet.state = TELEMETRY_NET_IDLE;
+  telemetryNet.nextAttemptAt = millis() + 1000UL;
+  blynkTxDropCoherentPair();
+  blynkLastAcceptedTelemetrySequence = 0;
+  wifiCurrentHotspot = wifiAttemptHotspot;
+  if (wifiCurrentHotspot && !hotspotTlsStart()) {
+    wifiCurrentHotspot = false;  // Keep the handover guard closed if reset is blocked.
+    Serial.println("[HOTSPOT TLS] unable to start secure transport tasks");
+    diagnosticResetRequest("HOTSPOT_TLS_TASK_START_FAILED");
+    return;
+  }
+  if (wifiCurrentHotspot && hotspotClockStartMs && HOTSPOT_TLS_DIAGNOSTICS)
+    Serial.println("[HOTSPOT CLOCK] Time synchronization completed");
+  hotspotClockStartMs = 0;
+  // Prime the TLS clock asynchronously on home Wi-Fi, so a later hotspot
+  // handover normally does not have to wait for the first NTP reply.
+  if (!wifiCurrentHotspot && !hotspotClockReady())
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+  wifiLastGoodApWasHotspot = wifiAttemptHotspot;
+  wifiNextHotspot = wifiHotspotConfigured();
+  if ((int32_t)(millis() - wifiNextHotspotScanMs) >= 0)
+    wifiNextHotspotScanMs = millis() + HOTSPOT_SCAN_INTERVAL_MS;
   // v3.9.143: report the REAL driver state (the INIT line only prints the
   // WIFI_SLEEP constant), plus channel/BSSID for correlating with AP logs.
   {
@@ -11585,7 +11674,7 @@ void wifiMarkConnected()
   // Blynk.config() sets server address only — does NOT block or spin.
   // STOCK BlynkSimpleEsp32 establishes the session from Blynk.run(); the loop
   // gates disconnected calls so the stock WiFiClient cannot retry continuously.
-  Blynk.config(BLYNK_AUTH, BLYNK_SERVER, BLYNK_PORT);
+  Blynk.config(BLYNK_AUTH, blynkEndpointHost(), blynkEndpointPort());
   blynkConfigured = true;
 #if CONNECTION_MODE == 1
   // Legacy BlynkProtocol::disconnect() sets state=DISCONNECTED, while
@@ -11601,11 +11690,45 @@ void wifiMarkConnected()
                   (unsigned long)BLYNK_FIRST_ASSOCIATION_GRACE_MS);
   }
   if (firstWifiAssociation) {
-    engMsgf("WiFi OK — Blynk config set %s:%d (initial handshake pending)", BLYNK_SERVER, BLYNK_PORT);
+    engMsgf("WiFi OK — Blynk config set %s:%d (initial handshake pending)",
+            wifiCurrentHotspot ? BLYNK_REMOTE_HOST : BLYNK_SERVER,
+            wifiCurrentHotspot ? BLYNK_REMOTE_PORT : BLYNK_PORT);
   } else {
-    engMsgf("WiFi OK — Blynk transport reset; config set %s:%d (handshake pending)", BLYNK_SERVER, BLYNK_PORT);
+    engMsgf("WiFi OK — Blynk transport reset; config set %s:%d (handshake pending)",
+            wifiCurrentHotspot ? BLYNK_REMOTE_HOST : BLYNK_SERVER,
+            wifiCurrentHotspot ? BLYNK_REMOTE_PORT : BLYNK_PORT);
   }
   buzzerTone(5000, 100);
+}
+
+// Runs only while connected at home. WiFi scans are asynchronous and use
+// the existing single-owner teardown/reconnect path when promotion is needed.
+static bool wifiHotspotPromotionService(uint32_t now)
+{
+  if (!wifiHotspotConfigured() || wifiCurrentHotspot) return false;
+  if (wifiHotspotScanInProgress) {
+    const int count = WiFi.scanComplete();
+    if (count == WIFI_SCAN_RUNNING) return false;
+    bool found = false;
+    for (int i = 0; i < count; ++i) {
+      if (WiFi.SSID(i) == HOTSPOT_WIFI_SSID) { found = true; break; }
+    }
+    WiFi.scanDelete();
+    wifiHotspotScanInProgress = false;
+    wifiNextHotspotScanMs = now + HOTSPOT_SCAN_INTERVAL_MS;
+    if (found) {
+      wifiNextHotspot = true;
+      wifiIntentionalTeardown("HOTSPOT_AVAILABLE", false);
+      wifiDisconnectSettleUntil = now + WIFI_DISCONNECT_SETTLE_MS;
+      wifiReconnectPending = true;
+      return true;
+    }
+  } else if ((int32_t)(now - wifiNextHotspotScanMs) >= 0) {
+    const int result = WiFi.scanNetworks(true);
+    if (result == WIFI_SCAN_RUNNING || result >= 0) wifiHotspotScanInProgress = true;
+    else wifiNextHotspotScanMs = now + HOTSPOT_SCAN_INTERVAL_MS;
+  }
+  return false;
 }
 
 void wifiService()
@@ -11613,6 +11736,28 @@ void wifiService()
   if (!WIFI) return;
 
   const uint32_t serviceNow = millis();
+  // TLS certificate dates require a real clock. Do not initialize Blynk or
+  // send a token while NTP is pending; return to home Wi-Fi if it fails.
+  if (wifiAttemptHotspot && WiFi.status() == WL_CONNECTED &&
+      wifiConnectInProgress && !hotspotClockReady()) {
+    if (!hotspotClockStartMs) {
+      hotspotClockStartMs = serviceNow ? serviceNow : 1;
+      if (HOTSPOT_TLS_DIAGNOSTICS)
+        Serial.println("[HOTSPOT CLOCK] Waiting for internet time synchronization");
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+    }
+    if ((uint32_t)(serviceNow - hotspotClockStartMs) >= 30000UL) {
+      hotspotClockStartMs = 0;
+      Serial.println("[HOTSPOT CLOCK] Time synchronization failed; trying home Wi-Fi");
+      wifiConnectInProgress = false;
+      wifiNextHotspot = false;
+      wifiNextHotspotScanMs = serviceNow + HOTSPOT_RETRY_COOLDOWN_MS;
+      wifiIntentionalTeardown("HOTSPOT_NTP_TIMEOUT", false);
+      wifiDisconnectSettleUntil = serviceNow + WIFI_DISCONNECT_SETTLE_MS;
+      wifiReconnectPending = true;
+    }
+    return;
+  }
   // v3.9.218: consume the event-task flag before any socket or WiFi recovery
   // state machine can issue overlapping work. Field logs show that repeated
   // esp_wifi_connect()/driver rebuild attempts can turn reason 16 into a
@@ -11676,15 +11821,30 @@ void wifiService()
                  WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
                  WiFi.RSSI(), WiFi.channel(), WiFi.BSSIDstr().c_str());
     }
+    if (wifiHotspotPromotionService(serviceNow)) return;
     return;
   }
 
-
+  if (wifiHotspotScanInProgress) {
+    esp_wifi_scan_stop();
+    WiFi.scanDelete();
+    wifiHotspotScanInProgress = false;
+  }
   unsigned long now = millis();
   if (wifiConnectInProgress) {
     // Do not block Core 1 while the WiFi driver performs its association.
     // If it takes too long, abandon this attempt and allow a later retry.
-    if (now - wifiConnectStarted >= WIFI_ASSOC_ATTEMPT_TIMEOUT_MS) {
+    const uint32_t associationTimeout = wifiAttemptHotspot ?
+        HOTSPOT_ASSOC_TIMEOUT_MS : WIFI_ASSOC_ATTEMPT_TIMEOUT_MS;
+    if (now - wifiConnectStarted >= associationTimeout) {
+      if (wifiAttemptHotspot) {
+        // If the hotspot is simply absent, keep checking promptly after
+        // connecting home. Back off longer after authentication/other errors.
+        const uint32_t retryDelay = wifiLastDisconnectReason == WIFI_REASON_NO_AP_FOUND_ID ?
+            HOTSPOT_SCAN_INTERVAL_MS : HOTSPOT_RETRY_COOLDOWN_MS;
+        wifiNextHotspotScanMs = now + retryDelay;
+      }
+      wifiNextHotspot = wifiHotspotConfigured() && !wifiAttemptHotspot;
       wifiConnectInProgress = false;
       if (wifiConsecutiveFailures < 0xFFFFFFFFUL) ++wifiConsecutiveFailures;
       if (wifiOfflineSince == 0) wifiOfflineSince = now;
@@ -11812,7 +11972,9 @@ void wifiService()
     wifiDisconnectEventPending = false;
     wifiUnexpectedObservationActive = true;
     wifiUnexpectedObservationStartedMs = now;
-    wifiUnexpectedObservationUntilMs = now + WIFI_UNEXPECTED_OBSERVATION_MS;
+    const uint32_t observationMs = wifiCurrentHotspot ?
+        HOTSPOT_LOSS_OBSERVATION_MS : WIFI_UNEXPECTED_OBSERVATION_MS;
+    wifiUnexpectedObservationUntilMs = now + observationMs;
     wifiUnexpectedObservationLastLogMs = 0;
     wifiFastReauthAttempts = 0;
     // Arduino-ESP32 3.3.12 STA.cpp has a process-lifetime `first_connect`
@@ -11827,7 +11989,7 @@ void wifiService()
     wifiFastReauthScheduled = !arduinoCoreOwnsFirstRetry;
     DBG_PRINTF("[WiFi OBSERVE] Unexpected STA_DISCONNECTED — reason=%u. Holding recovery for %lums to allow natural STA reconnect. seq=%lu unexpected=%lu RSSI=%d channel=%d BSSID=%s\n",
                (unsigned)wifiLastDisconnectReason,
-               (unsigned long)WIFI_UNEXPECTED_OBSERVATION_MS,
+               (unsigned long)observationMs,
                (unsigned long)wifiDisconnectEventSequence,
                (unsigned long)wifiUnexpectedDisconnectCount,
                WiFi.RSSI(), WiFi.channel(), WiFi.BSSIDstr().c_str());
@@ -11835,7 +11997,7 @@ void wifiService()
                   (unsigned)wifiLastDisconnectReason,
                   arduinoCoreOwnsFirstRetry ? "ARDUINO_CORE_FIRST_RETRY" : "SKETCH",
                   (unsigned long)(arduinoCoreOwnsFirstRetry ? 0UL : 500UL),
-                  (unsigned long)WIFI_UNEXPECTED_OBSERVATION_MS);
+                  (unsigned long)observationMs);
 
     // v3.9.133 DIAGNOSTIC: reason=204 (WIFI_REASON_HANDSHAKE_TIMEOUT) is a
     // WPA2 4-way EAPOL handshake timing failure, not a signal-strength
@@ -11907,13 +12069,17 @@ void wifiService()
     wifiFastReauthScheduled = false;
     wifiDisconnectEventPending = false;
     DBG_PRINTF("[WiFi OBSERVE] Fast recovery did not complete within %lums; cancelling the old attempt and rebuilding STA before a full scan. initialReason=%u latestReason=%u attempts=%u staConnected=%lu gotIP=%lu\n",
-               (unsigned long)WIFI_UNEXPECTED_OBSERVATION_MS,
+               (unsigned long)(wifiCurrentHotspot ? HOTSPOT_LOSS_OBSERVATION_MS :
+                               WIFI_UNEXPECTED_OBSERVATION_MS),
                (unsigned)wifiOutageInitialDisconnectReason,
                (unsigned)wifiLastDisconnectReason,
                (unsigned)wifiFastReauthAttempts,
                (unsigned long)wifiStaConnectedEventCount,
                (unsigned long)wifiGotIpEventCount);
-    wifiIntentionalTeardown("FAST_REAUTH_TIMEOUT_DRIVER_REBUILD", true);
+    const bool lostHotspot = wifiCurrentHotspot;
+    if (lostHotspot) wifiNextHotspot = false;
+    wifiIntentionalTeardown(lostHotspot ? "HOTSPOT_LOST_FALLBACK" :
+                            "FAST_REAUTH_TIMEOUT_DRIVER_REBUILD", !lostHotspot);
     wifiDisconnectSettleUntil = now + WIFI_DISCONNECT_SETTLE_MS;
     wifiReconnectPending = true;
     return;
@@ -11989,7 +12155,7 @@ bool wifiConnect()
   // Blynk.config() sets server address only — does NOT block or spin.
   // Blynk.run() in loop() completes the handshake on first call.
   // DO NOT use Blynk.connect(timeout) — it spins internally for 5s and causes IWDT crash.
-  Blynk.config(BLYNK_AUTH, BLYNK_SERVER, BLYNK_PORT);
+  Blynk.config(BLYNK_AUTH, blynkEndpointHost(), blynkEndpointPort());
   engMsgf("WiFi OK — Blynk config set %s:%d (connected=%d)", BLYNK_SERVER, BLYNK_PORT, Blynk.connected() ? 1 : 0);
   buzzerTone(5000, 100);
   return true;
@@ -12288,6 +12454,7 @@ void setup()
     Serial.println("[FATAL] Coherent telemetry boundary queue creation failed");
   } else {
     Core0ConnectionSnapshot initialConnection = {};
+    initialConnection.transportTls = -1;
     xQueueOverwrite(connectionSnapshotQueue, &initialConnection);
     Serial.println("[INIT] Core1-sealed V61/V62 pair queues ready");
   }
@@ -12493,13 +12660,14 @@ void setup()
   // dashboard and diagnostic pins are refreshed
   // one at a time instead of in bursts.
   // V61/V62 are produced on Core 1 and published by the Core-0 telemetry state machine.
+  blynkTimer.setInterval(TELEMETRY_HTTP_PERIOD_MS, blynkSendHotspotCoherentSnapshot);
   blynkTimer.setInterval(BLYNK_V4_INTERVAL_MS, blynkSendV4);
   blynkTimer.setInterval(BLYNK_DASHBOARD_ROUNDROBIN_MS, blynkSendDashboardRoundRobin);
   blynkTimer.setInterval(BLYNK_DIAG_ROUNDROBIN_MS, blynkSendDiagnosticsRoundRobin);
   blynkTimer.setInterval(MAP_SEND_INTERVAL_MS, blynkSendMap);
-  engMsgf("Setup OK v%s - Core-0 Blynk + nonblocking HTTP; Core-1 sensors only",
+  engMsgf("Setup OK v%s - home HTTP / hotspot Blynk TLS; Core-1 sensors only",
           FIRMWARE_VERSION);
-  Serial.printf("[Blynk DATA PLANE] V61/V62 persistent nonblocking HTTP on Core 0; record=%lums dashboard=%lums diagnostic=%lums V4=%lums pacing=%lums\n",
+  Serial.printf("[Blynk DATA PLANE] V61/V62 home HTTP or hotspot Blynk TLS; record=%lums dashboard=%lums diagnostic=%lums V4=%lums pacing=%lums\n",
                 (unsigned long)BLYNK_COHERENT_RECORD_MS,
                 (unsigned long)BLYNK_DASHBOARD_ROUNDROBIN_MS,
                 (unsigned long)BLYNK_DIAG_ROUNDROBIN_MS,
@@ -12554,10 +12722,17 @@ bool blynkProbeStart(const char* host, uint16_t port)
   if (blynkProbe.active) return true;  // already running — nothing to do
 
   IPAddress ip;
+  if (wifiCurrentHotspot) {
+    const uint32_t remoteIp = hotspotRemoteIp;
+    if (!remoteIp) return false;
+    ip = IPAddress(remoteIp);
+    host = nullptr;
+    port = BLYNK_REMOTE_PORT;
+  }
   // BLYNK_SERVER is a literal dotted-decimal IP, so parsing is pure string
   // work and cannot block. See historical note below on why hostByName()
   // is avoided here.
-  if (!ip.fromString(host)) {
+  if (host && !ip.fromString(host)) {
     if (!WiFi.hostByName(host, ip)) return false;
   }
 
@@ -12870,6 +13045,7 @@ static void blynkArpRefreshInTcpipThread(void *argument)
 
 static void blynkArpRefreshService(unsigned long now)
 {
+  if (wifiCurrentHotspot) return;
   if (blynkArpRefreshContext.completedSequence !=
       blynkArpRefreshReportedSequence) {
     blynkArpRefreshReportedSequence =
@@ -12950,6 +13126,15 @@ static inline bool blynkRunGuardCheck(uint32_t elapsedMs, const char* path)
 
 static void telemetryNetworkUpdateBlynkGate()
 {
+  // There is no independent HTTP stream on the hotspot, so its home-network
+  // isolation timers must not be interpreted as a second path there.
+  if (wifiCurrentHotspot) {
+    telemetryHttpPauseRequested = true;
+    telemetryHttpHealthThreatActive = false;
+    telemetryHttpHealthPauseLatched = false;
+    telemetryHttpHealthResumeNotBeforeMs = 0;
+    return;
+  }
   const uint32_t now = millis();
   // An application checkpoint and a protocol PING are the same end-to-end
   // ordered-stream proof. While the former is pending BlynkProtocol does not
@@ -13037,6 +13222,19 @@ void loop()
     core1StageBegin(CORE1_STAGE_WIFI_SERVICE);
     wifiService();
     core1StageEnd();
+
+    // Until the hotspot has a synchronized clock and its TLS route is
+    // configured, never run the old home-network transports on that link.
+    if (wifiAttemptHotspot && !wifiCurrentHotspot) {
+      delay(1);
+      return;
+    }
+    // Blynk's 3-second login deadline must start after the upstream TLS
+    // handshake, not while the secure bridge is still negotiating.
+    if (wifiCurrentHotspot && !hotspotBlynkTlsReady) {
+      delay(1);
+      return;
+    }
 
     // Shared-path recovery owns all network activity until the radio has been
     // rebuilt and a fresh GOT_IP has arrived. v3.9.204 returned only from
@@ -13467,7 +13665,7 @@ void loop()
   // One-time Blynk.config() after WiFi becomes available.  There is no
   // Blynk.config() in the reconnect loop.
   if (!blynkConfigured && WiFi.status() == WL_CONNECTED) {
-    Blynk.config(BLYNK_AUTH, BLYNK_SERVER, BLYNK_PORT);
+    Blynk.config(BLYNK_AUTH, blynkEndpointHost(), blynkEndpointPort());
     blynkConfigured = true;
     DBG_PRINTLN("[Blynk SIMPLE] config set — stock Blynk.run() owns connection");
   }
@@ -13596,19 +13794,19 @@ void loop()
     // shared ESP32 TCP path failure and authorize the bounded MCU restart.
     const uint32_t sequenceHoleNow = millis();
     const bool recentHttpTransportTimeout =
-        telemetryHttpLastFailureMs != 0 &&
+        !wifiCurrentHotspot && telemetryHttpLastFailureMs != 0 &&
         sequenceHoleNow - telemetryHttpLastFailureMs <=
             BLYNK_SHARED_PATH_CORROBORATION_MS;
     // v3.9.212: telemetryHttpLastFailureMs intentionally remains available for
     // diagnostics after HTTP recovers. It must therefore not, by itself, prove
     // that the second path is still broken. Require an unresolved failure
     // streak; a recovered one-off timeout receives socket-first Blynk repair.
-    const bool httpPathValidatedThisBoot = telemetryHttpSuccessCount > 0U;
+    const bool httpPathValidatedThisBoot = !wifiCurrentHotspot && telemetryHttpSuccessCount > 0U;
     const bool unresolvedRecentHttpFailure =
         httpPathValidatedThisBoot && recentHttpTransportTimeout &&
         telemetryHttpConsecutiveFailures >= 2U;
     const bool activeHttpCircuit =
-        telemetryHttpCircuitOpenUntilMs != 0 &&
+        !wifiCurrentHotspot && telemetryHttpCircuitOpenUntilMs != 0 &&
         (int32_t)(telemetryHttpCircuitOpenUntilMs - sequenceHoleNow) > 0;
     // A circuit is a pause timer, not fresh failure evidence. It deliberately
     // remains open for 90 seconds, so using it alone made a single recovered
