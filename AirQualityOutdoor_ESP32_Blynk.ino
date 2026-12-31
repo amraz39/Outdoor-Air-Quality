@@ -690,7 +690,7 @@ struct Core1TelemetryPair;
 //     requires a fresh unresolved streak of at least two HTTP failures.
 //   - V4 remains 1 second, V61/V62 remain an immutable timestamp pair, normal
 //     802.11b/g/n remains enabled, and Core 1 remains free of network calls.
-#define FIRMWARE_VERSION "3.9.252"
+#define FIRMWARE_VERSION "3.9.253"
 
 // v3.9.198 EARLY SESSION-PATH RECOVERY + FIRST-DISCONNECT OWNERSHIP
 //   - The v3.9.197 trace lost RESPONSE 691 while WiFi, heap and both cores were
@@ -4418,8 +4418,32 @@ enum : uint8_t { LOOP_STATE_BOOT=0, LOOP_STATE_RUN=1, LOOP_STATE_WIFI=2,
 volatile uint8_t sensorTaskState = SENSOR_STATE_BOOT;
 volatile uint8_t loopState = LOOP_STATE_BOOT;
 
+// Latest completed timing; UINT32_MAX means no sample has been observed.
+volatile uint32_t perfLastLoopGapMs = UINT32_MAX;
+volatile uint32_t perfLastSensorCycleMs = UINT32_MAX;
+volatile uint32_t perfLastBlynkRunMs = UINT32_MAX;
+volatile uint32_t perfLastGpsFeedMs = UINT32_MAX;
+volatile uint32_t perfLastI2cPathMs = UINT32_MAX;
+volatile uint32_t perfLastFastSendMs = UINT32_MAX;
+volatile uint32_t perfLastSlowSendMs = UINT32_MAX;
+volatile uint32_t perfLastPpsLedResponseMs = UINT32_MAX;
+volatile uint32_t perfLastAht21Ms = UINT32_MAX;
+volatile uint32_t perfLastEns160Ms = UINT32_MAX;
+volatile uint32_t perfLastBmi160Ms = UINT32_MAX;
+
 static inline void perfRecordMax(volatile uint32_t& dst, uint32_t value)
 {
+  if (&dst == &perfMaxLoopGapMs) perfLastLoopGapMs = value;
+  else if (&dst == &perfMaxSensorCycleMs) perfLastSensorCycleMs = value;
+  else if (&dst == &perfMaxBlynkRunMs) perfLastBlynkRunMs = value;
+  else if (&dst == &perfMaxGpsFeedMs) perfLastGpsFeedMs = value;
+  else if (&dst == &perfMaxI2cPathMs) perfLastI2cPathMs = value;
+  else if (&dst == &perfMaxFastSendMs) perfLastFastSendMs = value;
+  else if (&dst == &perfMaxSlowSendMs) perfLastSlowSendMs = value;
+  else if (&dst == &perfMaxPpsLedResponseMs) perfLastPpsLedResponseMs = value;
+  else if (&dst == &perfMaxAht21Ms) perfLastAht21Ms = value;
+  else if (&dst == &perfMaxEns160Ms) perfLastEns160Ms = value;
+  else if (&dst == &perfMaxBmi160Ms) perfLastBmi160Ms = value;
   if (value > dst) dst = value;
 }
 
@@ -4999,6 +5023,7 @@ uint8_t bmi160ActiveAddr = BMI160_ADDR;  // v3.9.32: runtime address; auto-detec
 #define V66 66  // opt-in server/ESP32 transport-capture control (0=off, 1=on)
 #define V67 67  // server-to-application live diagnostic mirror (ESP32 never writes)
 #define V68 68  // opt-in ESP32 probe: deviceMillis,sequence
+#define V69 69  // latest diagnostic timing samples (compact CSV)
 
 // CO heater controller: A1 is the switched low-side node, not the voltage
 // across the heater. Endpoints are learned after the 10k/10k divider scale.
@@ -10250,6 +10275,20 @@ void blynkSendDashboardRoundRobin()
 // v3.9.93: diagnostics are also spread out.  One diagnostic channel every
 // two seconds means V34-V65 are refreshed over about one minute instead of a
 // burst of ~30 writes that can itself create a send backlog.
+// Low-priority, bounded diagnostics: preserve V35-V50 and V61/V62 formats.
+void blynkSendCurrentTimings()
+{
+  if (WiFi.status() != WL_CONNECTED || !Blynk.connected() ||
+      blynkTxCongested(BLYNK_TX_HARD_LIMIT)) return;
+  char value[192];
+  int n = snprintf(value, sizeof(value), "%lu,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld",
+      (unsigned long)millis(),
+      (long)(int32_t)perfLastLoopGapMs, (long)(int32_t)perfLastSensorCycleMs, (long)(int32_t)perfLastBlynkRunMs, (long)(int32_t)perfLastGpsFeedMs, (long)(int32_t)perfLastI2cPathMs, (long)(int32_t)perfLastFastSendMs, (long)(int32_t)perfLastSlowSendMs, (long)(int32_t)perfLastPpsLedResponseMs, (long)(int32_t)perfLastAht21Ms, (long)(int32_t)perfLastEns160Ms, (long)(int32_t)perfLastBmi160Ms);
+  // The legacy virtualWrite formatter is limited to 128 bytes, including
+  // command and pin metadata; skip rather than transmit a truncated record.
+  if (n > 0 && n <= 115 && (size_t)n < sizeof(value)) safeWriteS(V69, value);
+}
+
 void blynkSendDiagnosticsRoundRobin()
 {
   if (WiFi.status() != WL_CONNECTED || !Blynk.connected()) return;
@@ -12664,6 +12703,7 @@ void setup()
   blynkTimer.setInterval(BLYNK_V4_INTERVAL_MS, blynkSendV4);
   blynkTimer.setInterval(BLYNK_DASHBOARD_ROUNDROBIN_MS, blynkSendDashboardRoundRobin);
   blynkTimer.setInterval(BLYNK_DIAG_ROUNDROBIN_MS, blynkSendDiagnosticsRoundRobin);
+  blynkTimer.setInterval(10000UL, blynkSendCurrentTimings);
   blynkTimer.setInterval(MAP_SEND_INTERVAL_MS, blynkSendMap);
   engMsgf("Setup OK v%s - home HTTP / hotspot Blynk TLS; Core-1 sensors only",
           FIRMWARE_VERSION);

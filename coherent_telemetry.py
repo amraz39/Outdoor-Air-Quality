@@ -22,6 +22,25 @@ V62_EXTRA_FIELDS = ("co_sense_mv", "co_sensor_v", "co_pwm_duty", "co_cal_configu
 SENSOR_FIELDS = tuple(dict.fromkeys(V61_FIELDS[2:] + V62_FIELDS[2:] + EXTRA_FIELDS + V62_EXTRA_FIELDS + ("dust_pulse_delta",)))
 
 
+DIAGNOSTIC_TIMING_FIELDS = ('current_loop_gap', 'current_sensor_cycle', 'current_blynk_run', 'current_gps_feed', 'current_i2c_path', 'current_fast_send', 'current_slow_send', 'current_pps_led', 'current_aht21', 'current_ens160', 'current_bmi160')
+
+
+def parse_diagnostic_timings(value):
+    """Return device timestamp and latest timings; negative means unavailable."""
+    try:
+        fields = str(value).split(",")
+        if len(fields) != len(DIAGNOSTIC_TIMING_FIELDS) + 1:
+            return None
+        timestamp = int(fields[0])
+        if timestamp < 0:
+            return None
+        numbers = [int(field) for field in fields[1:]]
+        return timestamp, {key: (number if number >= 0 else None)
+                           for key, number in zip(DIAGNOSTIC_TIMING_FIELDS, numbers)}
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def format_transport_indicator(value, fresh):
     """Display a reported device transport without inventing unknown values."""
     if value not in (0, 1):

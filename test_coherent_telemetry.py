@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime, timedelta
-from coherent_telemetry import parse_pair, parse_graph_history
+from coherent_telemetry import parse_pair, parse_graph_history, parse_diagnostic_timings
 
 class CoherentTelemetryTests(unittest.TestCase):
     def setUp(self):
@@ -78,5 +78,15 @@ class CoherentTelemetryTests(unittest.TestCase):
         _, values=parse_pair(','.join(a),','.join(b))
         self.assertIsNone(values['lat'])
         self.assertIsNone(values['imu_yaw'])
+
+    def test_diagnostic_timings_decode_and_reject_bad_payloads(self):
+        timestamp, values = parse_diagnostic_timings("123,12,24,1,2,3,4,5,6,7,8,-1")
+        self.assertEqual(timestamp, 123)
+        self.assertEqual(values["current_loop_gap"], 12)
+        self.assertEqual(values["current_sensor_cycle"], 24)
+        self.assertEqual(values["current_ens160"], 8)
+        self.assertIsNone(values["current_bmi160"])
+        self.assertIsNone(parse_diagnostic_timings("123,1,2"))
+        self.assertIsNone(parse_diagnostic_timings(None))
 
 if __name__ == '__main__': unittest.main()

@@ -1,7 +1,7 @@
 # Outdoor Air Quality Station — ESP32
 
-Current firmware: **v3.9.252**
-Current Windows dashboard: **v2.30** (`aq_dashboard.py`)
+Current firmware: **v3.9.253**
+Current Windows dashboard: **v2.32** (`aq_dashboard.py`)
 Target board package: **Arduino-ESP32 4.0.0**
 Backend: **self-hosted Blynk 0.41.18 / legacy Blynk protocol 0.6.1**
 Primary sketch: `AirQualityOutdoor_ESP32_Blynk.ino`
@@ -337,6 +337,10 @@ rollback baseline.
 | Adafruit GFX + SSD1306 | Optional OLED |
 
 BMI160 is driven directly through I2C registers. INMP441 uses the ESP-IDF 5.x standard I2S driver.
+
+Dashboard v2.32 also displays the V69 diagnostic message beneath V61 and V62 in the Messages section. The CSV capture remains limited to matched V61/V62 records.
+
+Dashboard v2.31 displays the latest completed diagnostic timing with its retained maximum in parentheses. Firmware v3.9.253 sends these latest timings on V69 approximately every 10 seconds, with normal queue and congestion checks; V35–V50 and V61/V62 keep their existing meanings. The device uses its existing verified Blynk TLS connection on the hotspot, and the dashboard retrieves V69 over HTTPS. The maximum is retained since boot and may refresh later than the current timing because diagnostic pins are published round-robin. With older firmware, the current timing is shown as N/A.
 
 ## Credentials
 

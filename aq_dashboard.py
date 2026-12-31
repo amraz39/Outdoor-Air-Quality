@@ -204,7 +204,7 @@
 # ============================================================
 
 import math
-from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS, format_transport_indicator
+from coherent_telemetry import parse_pair, parse_graph_history, SENSOR_FIELDS, format_transport_indicator, parse_diagnostic_timings
 from led_indicator import led_states
 from graph_tools import darken_hex, gap_indexes, zoom_limits
 from telemetry_capture import CsvCapture
@@ -342,7 +342,7 @@ DIAG_PINS = {
     "fast_send_max": 42, "slow_send_max": 43, "pps_led_max": 44,
     "i2c_device": 45, "i2c_op": 46, "i2c_errors": 47,
     "aht21_max": 48, "ens160_max": 49, "bmi160_max": 50,
-    "rtc_checkpoint": 51,
+    "rtc_checkpoint": 51, "current_timings": 69,
 }
 
 # Graph keys match the same coherent values shown in the sensor panels.
@@ -903,7 +903,7 @@ def _session():
 
 def _read_base_url(pin):
     """Use authenticated TLS for coherent telemetry; other pins stay local."""
-    if int(pin) in (61, 62):
+    if int(pin) in (61, 62, 69):
         return f"https://{BLYNK_REMOTE_HOST}:{BLYNK_REMOTE_PORT}"
     return f"http://{BLYNK_SERVER}:{BLYNK_PORT}"
 
@@ -1000,7 +1000,7 @@ def wifi_color_for(quality):
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-DASHBOARD_VERSION = "2.30"
+DASHBOARD_VERSION = "2.32"
 
 app = ctk.CTk()
 app.title(f"Outdoor Air Quality Station — ESP32 Dashboard v{DASHBOARD_VERSION}")
@@ -1250,7 +1250,14 @@ ctk.CTkLabel(msgs_v61_v62_card, text="📨  Message (V62)", font=FONT_LABEL,
 v_msg_v62 = ctk.CTkLabel(msgs_v61_v62_card, text="—", font=("Segoe UI", 13),
                           text_color=TXT_MAIN, anchor="w", wraplength=900,
                           justify="left")
-v_msg_v62.pack(anchor="w", padx=12, pady=(0, 10))
+v_msg_v62.pack(anchor="w", padx=12, pady=(0, 8))
+
+ctk.CTkLabel(msgs_v61_v62_card, text="📨  Message (V69)", font=FONT_LABEL,
+             text_color=TXT_SUB).pack(anchor="w", padx=12, pady=(0, 2))
+v_msg_v69 = ctk.CTkLabel(msgs_v61_v62_card, text="—", font=("Segoe UI", 13),
+                          text_color=TXT_MAIN, anchor="w", wraplength=900,
+                          justify="left")
+v_msg_v69.pack(anchor="w", padx=12, pady=(0, 10))
 
 # ============================================================
 # SECTION 3 — HISTORY GRAPHS (2x2) WITH SHARED TIME RANGE
@@ -1538,20 +1545,20 @@ diag_grid.pack(fill="x", padx=8, pady=(0, 12))
 DIAG_LABELS = [
     ("PPS count", "pps_count", ""),
     ("PPS age", "pps_age_ms", " ms"),
-    ("Max loop gap", "loop_gap_max", " ms"),
-    ("Max sensor cycle", "sensor_cycle_max", " ms"),
-    ("Max Blynk.run()", "blynk_run_max", " ms"),
-    ("Max GPS feed", "gps_feed_max", " ms"),
-    ("Max I2C path", "i2c_path_max", " ms"),
-    ("Max FAST send", "fast_send_max", " ms"),
-    ("Max SLOW send", "slow_send_max", " ms"),
-    ("Max PPS→LED", "pps_led_max", " ms"),
+    ("Loop gap", "loop_gap_max", " ms"),
+    ("Sensor cycle", "sensor_cycle_max", " ms"),
+    ("Blynk.run()", "blynk_run_max", " ms"),
+    ("GPS feed", "gps_feed_max", " ms"),
+    ("I2C path", "i2c_path_max", " ms"),
+    ("FAST send", "fast_send_max", " ms"),
+    ("SLOW send", "slow_send_max", " ms"),
+    ("PPS→LED", "pps_led_max", " ms"),
     ("Last I2C device", "i2c_device", ""),
     ("Last I2C op", "i2c_op", ""),
     ("I2C errors", "i2c_errors", ""),
-    ("Max AHT21 read", "aht21_max", " ms"),
-    ("Max ENS160 read", "ens160_max", " ms"),
-    ("Max BMI160 read", "bmi160_max", " ms"),
+    ("AHT21 read", "aht21_max", " ms"),
+    ("ENS160 read", "ens160_max", " ms"),
+    ("BMI160 read", "bmi160_max", " ms"),
 ]
 
 diag_value_labels = {}
@@ -2025,6 +2032,8 @@ def _poll_data_worker():
     global _last_data_signature, _last_pair_key, _last_pair_activity
     global _last_data_wallclock
 
+    timing_key = None
+    timing_at = 0.0
     while True:
         values = {}
         for name, pin in ALL_READ_PINS.items():
@@ -2039,6 +2048,16 @@ def _poll_data_worker():
             if values.get(name) is not None
         )
         now = time.monotonic()
+        parsed_timings = parse_diagnostic_timings(values.get("current_timings"))
+        if parsed_timings is not None:
+            key, timings = parsed_timings
+            if timing_key is None:
+                timing_key = key
+            elif key != timing_key:
+                timing_key, timing_at = key, now
+            if timing_at and now - timing_at <= 35.0:
+                values.update(timings)
+                values["current_timings_fresh"] = True
         key61 = _message_pair_key(values.get("msg_v61"))
         key62 = _message_pair_key(values.get("msg_v62"))
         matched_pair_key = key61 if key61 is not None and key61 == key62 else None
@@ -2802,6 +2821,8 @@ def _apply_values(values):
     # Replace the current widgets in-place. Do not append new messages/labels.
     v_eng_msg.configure(text=values.get("eng_msg") or "—")
     _apply_message_pair(values)
+    v_msg_v69.configure(text=str(values.get("current_timings"))
+                        if values.get("current_timings_fresh") else "—")
 
     # V34 is a single current reset-reason value. If the server ever returns
     # a multiline value, keep only the newest non-empty line so old messages
@@ -2818,8 +2839,15 @@ def _apply_values(values):
 
     v_rtc_checkpoint.configure(text=values.get("rtc_checkpoint") or "—")
 
+    current_timing_keys = {'loop_gap_max': 'current_loop_gap', 'sensor_cycle_max': 'current_sensor_cycle', 'blynk_run_max': 'current_blynk_run', 'gps_feed_max': 'current_gps_feed', 'i2c_path_max': 'current_i2c_path', 'fast_send_max': 'current_fast_send', 'slow_send_max': 'current_slow_send', 'pps_led_max': 'current_pps_led', 'aht21_max': 'current_aht21', 'ens160_max': 'current_ens160', 'bmi160_max': 'current_bmi160'}
     for key, (label_widget, unit) in diag_value_labels.items():
-        if key in ("i2c_device",):
+        if key in current_timing_keys:
+            current = _as_float(values, current_timing_keys[key])
+            maximum = _as_float(values, key)
+            current_text = fmt_int(current, unit) if current is not None else "N/A"
+            maximum_text = fmt_int(maximum, unit) if maximum is not None else "N/A"
+            label_widget.configure(text=f"{current_text} (max {maximum_text})")
+        elif key in ("i2c_device",):
             v = _as_float(values, key)
             label_widget.configure(text=I2C_DEVICE_NAMES.get(int(v), "N/A") if v is not None else "N/A")
         elif key in ("i2c_op",):
@@ -2952,7 +2980,7 @@ _NUMERIC_TILES = [
 
 _TEXT_LABELS = [
     v_gps_pps, v_inav_state, v_co_phase, v_co_cal,
-    v_eng_msg, v_msg_v61, v_msg_v62, v_app_telem_rnd,
+    v_eng_msg, v_msg_v61, v_msg_v62, v_msg_v69, v_app_telem_rnd,
     v_reset_reason, v_rtc_checkpoint,
 ]
 
